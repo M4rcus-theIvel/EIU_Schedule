@@ -1,0 +1,110 @@
+{
+  "App.tsx": {
+    "mtime": 1798388957.364028,
+    "seen": 1798389151.777566,
+    "ast_hash": "a3f7e3c643133a6a62cd4f2eccf04147",
+    "semantic_hash": ""
+  },
+  "app.config.js": {
+    "mtime": 1798388816.486314,
+    "seen": 1798389151.7775738,
+    "ast_hash": "0783cfb1b77d8a067f03b691f3dfd7f0",
+    "semantic_hash": ""
+  },
+  "eas.json": {
+    "mtime": 1798388816.584993,
+    "seen": 1798389151.7775779,
+    "ast_hash": "3733ec5e51703c0d6a1f09fa21b5b0a0",
+    "semantic_hash": ""
+  },
+  "index.ts": {
+    "mtime": 1798388957.2673507,
+    "seen": 1798389151.7775795,
+    "ast_hash": "75a0f817cef9152c35b2ec398b8ae1b1",
+    "semantic_hash": ""
+  },
+  "package.json": {
+    "mtime": 1798389069.9132192,
+    "seen": 1798389151.777581,
+    "ast_hash": "57337308afaff18f6caf8a24b66c5d51",
+    "semantic_hash": ""
+  },
+  "src/eiuApi.ts": {
+    "mtime": 1798389088.879302,
+    "seen": 1798389151.7775824,
+    "ast_hash": "9d45a03f70ae2c5ff037ec107e8cc7f5",
+    "semantic_hash": ""
+  },
+  "src/notificationsAndSync.ts": {
+    "mtime": 1798388957.172995,
+    "seen": 1798389151.7775838,
+    "ast_hash": "9e83d635f3af21459cecc776bb7cb90a",
+    "semantic_hash": ""
+  },
+  "src/secureChunking.ts": {
+    "mtime": 1798388886.118548,
+    "seen": 1798389151.7775853,
+    "ast_hash": "e25faacdf5c31652ff2913d3463f4b26",
+    "semantic_hash": ""
+  },
+  "src/storage.ts": {
+    "mtime": 1798388956.9508612,
+    "seen": 1798389151.7775865,
+    "ast_hash": "5fc4aa0738b4bde0f9633dc5105db4b8",
+    "semantic_hash": ""
+  },
+  "src/timetableLogic.ts": {
+    "mtime": 1798388886.2177799,
+    "seen": 1798389151.7775877,
+    "ast_hash": "d3db1d5d21e78398298437a5fa264f00",
+    "semantic_hash": ""
+  },
+  "src/types.ts": {
+    "mtime": 1798388886.0094886,
+    "seen": 1798389151.777589,
+    "ast_hash": "094956f20ce825dcef77b84e6e25ff81",
+    "semantic_hash": ""
+  },
+  "tests/timetableLogic.test.ts": {
+    "mtime": 1798388886.3398602,
+    "seen": 1798389151.7775908,
+    "ast_hash": "f700316fe454bef8d10b55937f9543af",
+    "semantic_hash": ""
+  },
+  "tsconfig.json": {
+    "mtime": 1798388816.2898812,
+    "seen": 1798389151.7775917,
+    "ast_hash": "55b0f618cd1f6174c0b7cf83606b9219",
+    "semantic_hash": ""
+  },
+  "tsconfig.test.json": {
+    "mtime": 1798388816.382764,
+    "seen": 1798389151.7775931,
+    "ast_hash": "cee9a38a7bb438a7d48374dd114d43f3",
+    "semantic_hash": ""
+  },
+  "README.md": {
+    "mtime": 1798388816.869584,
+    "seen": 1798389151.7775946,
+    "ast_hash": "4d4b45695d00b850e4ecbe68d8d518cf",
+    "semantic_hash": ""
+  },
+  "assets/adaptive-icon.png": {
+    "mtime": 1798388828.1617386,
+    "seen": 1798389151.7775962,
+    "ast_hash": "3b9d06af2f2149c5488d29e5046b42b5",
+    "semantic_hash": ""
+  },
+  "assets/icon.png": {
+    "mtime": 1798388828.132139,
+    "seen": 1798389151.7775974,
+    "ast_hash": "2f1237b8c9f584daceb58a7bd2ed3486",
+    "semantic_hash": ""
+  },
+  "package-lock.json": {
+    "mtime": 1798389070.099362,
+    "seen": 1798389151.7775986,
+    "ast_hash": "224221f930ab91d49829fb2aaa71a0d7",
+    "semantic_hash": ""
+  }
+}

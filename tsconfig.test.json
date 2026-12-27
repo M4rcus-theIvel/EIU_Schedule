@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true
+  },
+  "include": [
+    "src/types.ts",
+    "src/timetableLogic.ts",
+    "src/secureChunking.ts",
+    "tests/**/*.ts"
+  ],
+  "exclude": ["node_modules"]
+}
