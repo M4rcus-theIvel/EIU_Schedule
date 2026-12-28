@@ -10,13 +10,16 @@ import {
   wipeSavedPassword,
 } from './storage.ts';
 import {
+  assertValidEiuEnvelope,
   formatDateInHoChiMinh,
+  formatNetworkFetchError,
   generateUaHeader,
   normalizeTimetableResponse,
+  parseAuthSessionFromLoginPayload,
+  resolveEffectiveIdpc,
   selectActiveSemester,
 } from './timetableLogic.ts';
 import type {
-  AuthMethod,
   AuthSession,
   ClassSession,
   EiuApiEnvelope,
@@ -95,35 +98,20 @@ function encodeFormBody(fields: Record<string, string>): string {
     .join('&');
 }
 
-function toAuthSession(
-  payload: EiuLoginResponse,
-  authMethod: AuthMethod,
-  fallbackId: string,
-  fallbackRefreshToken = '',
-): AuthSession {
-  if (!payload.access_token) {
-    throw new Error(payload.error_description || payload.message || 'Phản hồi đăng nhập không có access_token.');
-  }
-  const studentId = String(payload.userName || payload.principal || fallbackId).trim();
-  const studentName = String(payload.name || studentId).trim();
-  return {
-    accessToken: payload.access_token,
-    refreshToken: payload.refresh_token || fallbackRefreshToken,
-    idpc: payload.idpc !== undefined && payload.idpc !== null ? String(payload.idpc) : '0',
-    studentId,
-    studentName,
-    authMethod,
-  };
-}
-
 async function requestTokenEndpoint(
   fields: Record<string, string>,
 ): Promise<{ status: number; data: EiuLoginResponse }> {
-  const res = await fetch(LOGIN_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: encodeFormBody(fields),
-  });
+  const encodedBody = encodeFormBody(fields);
+  let res: Response;
+  try {
+    res = await fetch(LOGIN_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: encodedBody,
+    });
+  } catch (err: unknown) {
+    throw new Error(formatNetworkFetchError(err));
+  }
   let data: EiuLoginResponse = {};
   try {
     data = (await res.json()) as EiuLoginResponse;
@@ -163,7 +151,7 @@ export async function loginWithPassword(
     );
   }
 
-  const session = toAuthSession(data, 'password', cleanUser);
+  const session = parseAuthSessionFromLoginPayload(data, 'password', cleanUser);
   await saveAuthSession(session);
   if (rememberPassword) {
     await savePasswordCredentials({ username: cleanUser, password });
@@ -187,7 +175,7 @@ async function exchangeGoogleAccessToken(googleAccessToken: string): Promise<Aut
     const detail = data.error_description || data.message || data.error;
     throw new GoogleAudienceRejectedError(detail);
   }
-  const session = toAuthSession(data, 'google', 'eiu-google');
+  const session = parseAuthSessionFromLoginPayload(data, 'google', 'eiu-google');
   await saveAuthSession(session);
   await wipeSavedPassword();
   await setAuthExpiredNotified(false);
@@ -259,7 +247,7 @@ async function renewSession(current: AuthSession): Promise<AuthSession> {
       refresh_token: current.refreshToken,
     });
     if (refreshRes.status >= 200 && refreshRes.status < 300 && refreshRes.data.access_token) {
-      const updated = toAuthSession(
+      const updated = parseAuthSessionFromLoginPayload(
         refreshRes.data,
         current.authMethod,
         current.studentId,
@@ -284,7 +272,7 @@ async function renewSession(current: AuthSession): Promise<AuthSession> {
         mgr: '1',
       });
       if (pwRes.status >= 200 && pwRes.status < 300 && pwRes.data.access_token) {
-        const updated = toAuthSession(pwRes.data, 'password', creds.username);
+        const updated = parseAuthSessionFromLoginPayload(pwRes.data, 'password', creds.username);
         await saveAuthSession(updated);
         await setAuthExpiredNotified(false);
         return updated;
@@ -324,16 +312,24 @@ export async function authenticatedPost<T>(
 
   const fullUrl = `${EIU_BASE_URL}${apiPath}`;
   const send = async (sess: AuthSession): Promise<{ status: number; json: EiuApiEnvelope<T> }> => {
-    const res = await fetch(fullUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${sess.accessToken}`,
-        idpc: sess.idpc || '0',
-        ua: generateUaHeader(fullUrl),
-      },
-      body: typeof body === 'string' ? body : JSON.stringify(body),
-    });
+    const headers = {
+      Accept: 'application/json, text/plain, */*',
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${sess.accessToken}`,
+      idpc: resolveEffectiveIdpc(sess),
+      ua: generateUaHeader(fullUrl),
+    };
+    const serializedBody = typeof body === 'string' ? body : JSON.stringify(body);
+    let res: Response;
+    try {
+      res = await fetch(fullUrl, {
+        method: 'POST',
+        headers,
+        body: serializedBody,
+      });
+    } catch (err: unknown) {
+      throw new Error(formatNetworkFetchError(err));
+    }
     let json: EiuApiEnvelope<T> = {};
     try {
       json = (await res.json()) as EiuApiEnvelope<T>;
@@ -380,12 +376,13 @@ export async function fetchCurrentTimetable(): Promise<FetchedTimetableResult> {
     },
   });
 
-  if (!semRes.data) {
-    throw new Error('Không lấy được danh sách học kỳ từ cổng EIU.');
-  }
+  const semData = assertValidEiuEnvelope(
+    semRes,
+    'Không lấy được danh sách học kỳ từ cổng EIU.',
+  );
 
   const todayYmd = formatDateInHoChiMinh(new Date());
-  const active = selectActiveSemester(semRes.data, todayYmd);
+  const active = selectActiveSemester(semData, todayYmd);
   if (!active) {
     throw new Error('Không tìm thấy học kỳ hiện tại.');
   }
@@ -402,7 +399,11 @@ export async function fetchCurrentTimetable(): Promise<FetchedTimetableResult> {
     },
   });
 
-  const sessions = tkbRes.data ? normalizeTimetableResponse(tkbRes.data) : [];
+  const tkbData = assertValidEiuEnvelope(
+    tkbRes,
+    'Không lấy được dữ liệu thời khóa biểu từ cổng EIU.',
+  );
+  const sessions = normalizeTimetableResponse(tkbData);
   return {
     studentId: session.studentId,
     semesterCode: active.hoc_ky,

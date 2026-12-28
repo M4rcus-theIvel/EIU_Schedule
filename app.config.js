@@ -8,22 +8,26 @@ module.exports = {
   expo: {
     name: 'EIU Thời Khóa Biểu',
     slug: 'eiu-tkb',
-    version: '1.0.0',
+    version: '1.0.2',
     orientation: 'portrait',
     scheme: 'eiu-tkb',
     icon: './assets/icon.png',
     userInterfaceStyle: 'light',
     ios: {
       bundleIdentifier: 'vn.edu.eiu.tkb',
+      buildNumber: '3',
       supportsTablet: true,
     },
     android: {
       package: 'vn.edu.eiu.tkb',
+      versionCode: 3,
       adaptiveIcon: {
         foregroundImage: './assets/adaptive-icon.png',
         backgroundColor: '#005A9C',
       },
       permissions: [
+        'INTERNET',
+        'ACCESS_NETWORK_STATE',
         'RECEIVE_BOOT_COMPLETED',
         'WAKE_LOCK',
         'SCHEDULE_EXACT_ALARM',
@@ -31,6 +35,9 @@ module.exports = {
       ],
     },
     plugins: [
+      // Keep before 'expo-notifications': mod actions run in reverse order, stripping 'aps-environment' last for Free Apple ID sideloading
+      './plugins/withIosFreeSideload',
+      './plugins/withEiuTlsTrust',
       'expo-secure-store',
       'expo-notifications',
       'expo-background-task',
@@ -41,5 +48,10 @@ module.exports = {
         },
       ],
     ],
+    extra: {
+      eas: {
+        projectId: '6014b39d-4415-470b-a480-fcffcbdf1273',
+      },
+    },
   },
 };

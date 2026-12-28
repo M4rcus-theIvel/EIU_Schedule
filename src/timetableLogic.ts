@@ -1,13 +1,21 @@
 import { encodeBytesBase64 } from './secureChunking.ts';
 import type {
+  AuthMethod,
+  AuthSession,
   ClassSession,
+  EiuApiEnvelope,
+  EiuLoginResponse,
   EiuPeriodSlot,
   EiuSemesterData,
   EiuSemesterItem,
   EiuTimetableData,
   MorningSummaryPlan,
+  ParsedClassLocation,
   TimetableChange,
 } from './types.ts';
+
+export const AUTH_SESSION_SCHEMA_VERSION = 2;
+export const TIMETABLE_CACHE_SCHEMA_VERSION = 2;
 
 // AQTech static 32-byte key table extracted from aao.eiu.edu.vn bundle (QTMD-V 2026.12P.01)
 const SC_TABLE = [
@@ -70,26 +78,81 @@ export function formatDateInHoChiMinh(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
+function parsePositiveInt(val: unknown): number | null {
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    const num = Number(trimmed);
+    return Number.isInteger(num) && num > 0 ? num : null;
+  }
+  if (typeof val === 'number') {
+    return Number.isInteger(val) && val > 0 ? val : null;
+  }
+  return null;
+}
+
+function toValidYmd(year: number, month: number, day: number): string {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return '';
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return '';
+  }
+  return `${year}-${pad2(month)}-${pad2(day)}`;
+}
+
 export function parseEiuDateToYmd(rawDate: string | null | undefined): string {
   if (!rawDate) return '';
   const s = rawDate.trim();
   if (!s) return '';
 
-  const dmyMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{4})/.exec(s);
-  if (dmyMatch) {
-    return `${dmyMatch[3]}-${pad2(Number(dmyMatch[2]))}-${pad2(Number(dmyMatch[1]))}`;
+  const aspNetMatch = /^\/Date\((-?\d+)(?:[+-]\d{4})?\)\/$/i.exec(s);
+  if (aspNetMatch) {
+    const parsed = new Date(Number(aspNetMatch[1]));
+    return Number.isNaN(parsed.getTime()) ? '' : formatDateInHoChiMinh(parsed);
   }
 
-  if (/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
-    const parsed = new Date(s);
-    if (!Number.isNaN(parsed.getTime())) {
-      return formatDateInHoChiMinh(parsed);
+  const slashMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:$|\s|T)/.exec(s);
+  if (slashMatch) {
+    const a = Number(slashMatch[1]);
+    const b = Number(slashMatch[2]);
+    const y = Number(slashMatch[3]);
+    if (a >= 1 && a <= 12 && b >= 13 && b <= 31) {
+      return toValidYmd(y, a, b);
     }
+    if (a >= 13 && a <= 31 && b >= 1 && b <= 12) {
+      return toValidYmd(y, b, a);
+    }
+    if (a >= 1 && a <= 12 && b >= 1 && b <= 12) {
+      return /\b(?:AM|PM)\b/i.test(s) ? toValidYmd(y, a, b) : toValidYmd(y, b, a);
+    }
+    return '';
   }
 
-  const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
-  if (ymdMatch) {
-    return `${ymdMatch[1]}-${ymdMatch[2]}-${ymdMatch[3]}`;
+  const ymdPrefixMatch = /^(\d{4})-(\d{2})-(\d{2})(?:$|\s|T)/.exec(s);
+  if (/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    if (ymdPrefixMatch && !toValidYmd(Number(ymdPrefixMatch[1]), Number(ymdPrefixMatch[2]), Number(ymdPrefixMatch[3]))) {
+      return '';
+    }
+    const parsed = new Date(s);
+    return Number.isNaN(parsed.getTime()) ? '' : formatDateInHoChiMinh(parsed);
+  }
+
+  if (ymdPrefixMatch) {
+    return toValidYmd(Number(ymdPrefixMatch[1]), Number(ymdPrefixMatch[2]), Number(ymdPrefixMatch[3]));
   }
 
   const fallback = new Date(s);
@@ -97,6 +160,128 @@ export function parseEiuDateToYmd(rawDate: string | null | undefined): string {
     return formatDateInHoChiMinh(fallback);
   }
   return '';
+}
+
+export function resolveTimetableItemDate(
+  rawNgayHoc: string | null | undefined,
+  weekStartRaw?: string | null,
+  weekEndRaw?: string | null,
+  thuKieuSo?: number | string | null,
+): string {
+  const weekStartYmd = parseEiuDateToYmd(weekStartRaw);
+  const weekEndYmd = parseEiuDateToYmd(weekEndRaw);
+
+  if (rawNgayHoc) {
+    const s = rawNgayHoc.trim();
+    const slashMatch = /^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:$|\s|T)/.exec(s);
+    if (slashMatch && weekStartYmd && weekEndYmd && !/\b(?:AM|PM)\b/i.test(s)) {
+      const a = Number(slashMatch[1]);
+      const b = Number(slashMatch[2]);
+      const y = Number(slashMatch[3]);
+      if (a >= 1 && a <= 12 && b >= 1 && b <= 12) {
+        const dmy = toValidYmd(y, b, a);
+        const mdy = toValidYmd(y, a, b);
+        const dmyIn = Boolean(dmy && weekStartYmd <= dmy && dmy <= weekEndYmd);
+        const mdyIn = Boolean(mdy && weekStartYmd <= mdy && mdy <= weekEndYmd);
+        if (mdyIn && !dmyIn) return mdy;
+        if (dmyIn && !mdyIn) return dmy;
+      }
+    }
+  }
+
+  const parsed = parseEiuDateToYmd(rawNgayHoc);
+  if (parsed) return parsed;
+
+  const thu = parsePositiveInt(thuKieuSo);
+  if (weekStartYmd && thu !== null && thu >= 2 && thu <= 8) {
+    return addDaysYmd(weekStartYmd, thu - 2);
+  }
+  return '';
+}
+
+export function normalizeOnlineLink(raw: string | null | undefined): string {
+  const s = (raw ?? '').trim();
+  if (!s) return '';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+    return /^https?:\/\/\S+$/i.test(s) ? s : '';
+  }
+  return /^[\w.-]+\.[a-z]{2,}(?:[/:?#]\S*)?$/i.test(s) ? `https://${s}` : '';
+}
+
+export function parseClassLocation(
+  room: string | null | undefined,
+  campus: string | null | undefined = '',
+): ParsedClassLocation {
+  const rawRoom = (room ?? '').trim();
+  const cleanCampus = (campus ?? '').trim();
+
+  if (!rawRoom) {
+    return {
+      isOnline: false,
+      headline: 'Chưa xếp phòng học',
+      subline: cleanCampus || 'Kiểm tra lại sau trên cổng AAO',
+      building: '',
+      floor: '',
+      roomName: '',
+      roomType: '',
+    };
+  }
+
+  if (/^\s*online\b/i.test(rawRoom)) {
+    const splitMatch = /^(online[^-]*?)\s*-\s*([A-Za-zÀ-ỹ].*)$/i.exec(rawRoom);
+    const primary = splitMatch ? splitMatch[1].trim() : rawRoom;
+    const rawExtra = splitMatch ? splitMatch[2].trim() : '';
+    const extra = rawExtra.toLowerCase() === primary.toLowerCase() ? '' : rawExtra;
+    return {
+      isOnline: true,
+      headline: `Học trực tuyến (${primary})`,
+      subline: [extra, cleanCampus].filter(Boolean).join(' • ') || 'Học online — không đến phòng học tại trường',
+      building: '',
+      floor: '',
+      roomName: primary,
+      roomType: extra,
+    };
+  }
+
+  const blockMatch = /^([A-Za-z0-9_]+)\.B(\d+[A-Za-z]?)(?:\s*-\s*(.+))?$/i.exec(rawRoom);
+  if (blockMatch) {
+    const roomToken = blockMatch[1];
+    const blockCode = blockMatch[2].toUpperCase();
+    const building = `Tòa B${blockCode}`;
+    const floor = /^[1-9]\d{2}[A-Za-z]?$/.test(roomToken) ? `Tầng ${roomToken[0]}` : '';
+    const roomName = `Phòng ${roomToken}`;
+    const rawDesc = (blockMatch[3] ?? '').trim();
+    const rawBase = `${roomToken}.b${blockCode}`.toLowerCase();
+    const roomType =
+      rawDesc.toLowerCase() === roomToken.toLowerCase() || rawDesc.toLowerCase() === rawBase
+        ? ''
+        : rawDesc;
+    return {
+      isOnline: false,
+      headline: [building, floor, roomName].filter(Boolean).join(' • '),
+      subline: [roomType, cleanCampus].filter(Boolean).join(' • '),
+      building,
+      floor,
+      roomName,
+      roomType,
+    };
+  }
+
+  const genericSplit = /^([^-]+?)\s*-\s*([A-Za-zÀ-ỹ].*)$/.exec(rawRoom);
+  const main = genericSplit ? genericSplit[1].trim() : rawRoom;
+  const rawDesc = genericSplit ? genericSplit[2].trim() : '';
+  const desc = rawDesc.toLowerCase() === main.toLowerCase() ? '' : rawDesc;
+  const roomName = /^(phòng|hội trường|sân|tòa|khu|lab)\b/i.test(main) ? main : `Phòng ${main}`;
+
+  return {
+    isOnline: false,
+    headline: roomName,
+    subline: [desc, cleanCampus].filter(Boolean).join(' • '),
+    building: '',
+    floor: '',
+    roomName,
+    roomType: desc,
+  };
 }
 
 export function parseYmdToUtcDate(dateYmd: string): Date {
@@ -158,8 +343,9 @@ function normalizeTime(raw: string | null | undefined): string {
 export function normalizeTimetableResponse(data: EiuTimetableData): ClassSession[] {
   const periodMap = new Map<number, EiuPeriodSlot>();
   for (const slot of data.ds_tiet_trong_ngay ?? []) {
-    if (typeof slot.tiet === 'number') {
-      periodMap.set(slot.tiet, slot);
+    const periodNum = parsePositiveInt(slot.tiet);
+    if (periodNum !== null) {
+      periodMap.set(periodNum, slot);
     }
   }
 
@@ -169,13 +355,18 @@ export function normalizeTimetableResponse(data: EiuTimetableData): ClassSession
     for (const raw of week.ds_thoi_khoa_bieu ?? []) {
       const subjectCode = (raw.ma_mon ?? '').trim();
       const subjectName = (raw.ten_mon ?? raw.ten_mon_eg ?? subjectCode).trim();
-      const date = parseEiuDateToYmd(raw.ngay_hoc);
+      const date = resolveTimetableItemDate(
+        raw.ngay_hoc,
+        week.ngay_bat_dau,
+        week.ngay_ket_thuc,
+        raw.thu_kieu_so,
+      );
       if ((!subjectCode && !subjectName) || !date) {
         continue;
       }
 
-      const startPeriod = typeof raw.tiet_bat_dau === 'number' && raw.tiet_bat_dau > 0 ? raw.tiet_bat_dau : 1;
-      const periodCount = typeof raw.so_tiet === 'number' && raw.so_tiet > 0 ? raw.so_tiet : 1;
+      const startPeriod = parsePositiveInt(raw.tiet_bat_dau) ?? 1;
+      const periodCount = parsePositiveInt(raw.so_tiet) ?? 1;
       const endPeriod = startPeriod + periodCount - 1;
 
       const startTime =
@@ -191,12 +382,13 @@ export function normalizeTimetableResponse(data: EiuTimetableData): ClassSession
       const practicalGroup = (raw.ma_to_th ?? '').trim();
       const courseGroupKey = `${String(raw.id_to_hoc ?? subjectCode).trim()}|${group}|${practicalGroup}`;
       const rawId = raw.id_tkb !== undefined && raw.id_tkb !== null ? String(raw.id_tkb).trim() : '';
-      const sessionId = rawId && rawId !== '0' ? rawId : `${courseGroupKey}|${date}|${startPeriod}`;
+      // AQTech reuses id_tkb across recurring weekly occurrences; include date and startPeriod to prevent overwriting
+      const baseKey = rawId && rawId !== '0' ? `tkb:${rawId}` : `cg:${courseGroupKey}`;
+      const sessionId = `${baseKey}|${date}|${startPeriod}`;
 
+      const parsedThu = parsePositiveInt(raw.thu_kieu_so);
       const dayOfWeek =
-        typeof raw.thu_kieu_so === 'number' && raw.thu_kieu_so >= 2 && raw.thu_kieu_so <= 8
-          ? raw.thu_kieu_so
-          : getDayOfWeekFromYmd(date);
+        parsedThu !== null && parsedThu >= 2 && parsedThu <= 8 ? parsedThu : getDayOfWeekFromYmd(date);
 
       bySessionId.set(sessionId, {
         sessionId,
@@ -207,7 +399,7 @@ export function normalizeTimetableResponse(data: EiuTimetableData): ClassSession
         subjectName,
         group,
         room: (raw.ma_phong ?? '').trim(),
-        campus: (raw.dia_chi_co_so ?? '').trim(),
+        campus: firstNonEmpty(raw.dia_chi_co_so, raw.ten_dvpc),
         lecturer: (raw.ten_giang_vien ?? '').trim(),
         startPeriod,
         periodCount,
@@ -216,7 +408,8 @@ export function normalizeTimetableResponse(data: EiuTimetableData): ClassSession
         isMakeup: Boolean(raw.is_day_bu),
         isCancelled: Boolean(raw.is_nghi_day),
         cancelReason: (raw.ly_do_nghi_day ?? '').trim(),
-        onlineLink: (raw.link_hoc_online ?? '').trim(),
+        onlineLink: normalizeOnlineLink(raw.link_hoc_online),
+        note: (raw.gc_kqdk ?? '').trim(),
       });
     }
   }
@@ -280,7 +473,7 @@ function buildChangeNotification(
   const label = session.subjectCode ? `${session.subjectName} (${session.subjectCode})` : session.subjectName;
   const dateDm = formatShortDm(session.date);
   const timeRange = `${session.startTime}–${session.endTime}`;
-  const roomText = session.room ? `Phòng ${session.room}` : 'Chưa có phòng';
+  const roomText = parseClassLocation(session.room, session.campus).headline;
 
   if (type === 'makeup_added') {
     return {
@@ -456,7 +649,7 @@ export function buildMorningSummaries(
     const hasMakeup = list.some((item) => item.isMakeup);
     const makeupTag = hasMakeup ? ' (có dạy bù)' : '';
     const firstLabel = first.subjectCode || first.subjectName;
-    const firstRoom = first.room ? ` • Phòng ${first.room}` : '';
+    const firstRoom = ` • ${parseClassLocation(first.room, first.campus).headline}`;
     const preview = list
       .slice(0, 2)
       .map((s) => `${s.startTime} ${s.subjectCode || s.subjectName}${s.isMakeup ? ' [Dạy bù]' : ''}`)
@@ -475,4 +668,68 @@ export function buildMorningSummaries(
   }
 
   return plans;
+}
+
+function firstNonEmpty(...values: Array<string | number | null | undefined>): string {
+  for (const val of values) {
+    if (val === null || val === undefined) continue;
+    const trimmed = String(val).trim();
+    if (trimmed !== '') return trimmed;
+  }
+  return '';
+}
+
+export function parseAuthSessionFromLoginPayload(
+  payload: EiuLoginResponse,
+  authMethod: AuthMethod,
+  fallbackId: string,
+  fallbackRefreshToken = '',
+): AuthSession {
+  const accessToken = firstNonEmpty(payload.access_token);
+  if (!accessToken) {
+    throw new Error(
+      payload.error_description || payload.message || 'Phản hồi đăng nhập không có access_token.',
+    );
+  }
+  const studentId = firstNonEmpty(payload.userName, payload.principal, fallbackId);
+  const studentName = firstNonEmpty(payload.name, payload.FullName, studentId);
+  // main.js signIn never maps IDDVPC to the idpc header; browser sends "0"
+  const idpc = firstNonEmpty(payload.idpc, '0');
+  const refreshToken = firstNonEmpty(payload.refresh_token, fallbackRefreshToken);
+
+  return {
+    accessToken,
+    refreshToken,
+    idpc,
+    studentId,
+    studentName,
+    authMethod,
+    authSchemaVersion: AUTH_SESSION_SCHEMA_VERSION,
+  };
+}
+
+export function resolveEffectiveIdpc(
+  session: Pick<AuthSession, 'idpc' | 'authSchemaVersion'>,
+): string {
+  return session.authSchemaVersion === AUTH_SESSION_SCHEMA_VERSION ? session.idpc || '0' : '0';
+}
+
+export function assertValidEiuEnvelope<T>(
+  envelope: EiuApiEnvelope<T>,
+  fallbackMessage: string,
+): T {
+  if (
+    envelope.result === false ||
+    (typeof envelope.code === 'number' && envelope.code !== 200) ||
+    envelope.data === undefined ||
+    envelope.data === null
+  ) {
+    throw new Error(firstNonEmpty(envelope.message, envelope.error) || fallbackMessage);
+  }
+  return envelope.data;
+}
+
+export function formatNetworkFetchError(err: unknown): string {
+  const detail = err instanceof Error && err.message ? err.message : 'Network error';
+  return `Không thể kết nối tới cổng EIU (aao.eiu.edu.vn). Vui lòng kiểm tra kết nối Wi-Fi/4G hoặc trạng thái máy chủ trường. (${detail})`;
 }

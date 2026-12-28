@@ -80,6 +80,7 @@ export async function loadAuthSession(): Promise<AuthSession | null> {
       studentId: parsed.studentId,
       studentName: parsed.studentName ?? parsed.studentId,
       authMethod: parsed.authMethod,
+      authSchemaVersion: parsed.authSchemaVersion,
     };
   } catch {
     return null;

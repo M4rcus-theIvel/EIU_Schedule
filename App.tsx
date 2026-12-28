@@ -11,6 +11,7 @@ import {
   RefreshControl,
   SafeAreaView,
   ScrollView,
+  StatusBar as RNStatusBar,
   StyleSheet,
   Text,
   TextInput,
@@ -50,8 +51,18 @@ import {
   getClassesForDate,
   getDayOfWeekFromYmd,
   getWeekDatesFromYmd,
+  parseClassLocation,
 } from './src/timetableLogic.ts';
 import type { AuthSession, CachedTimetable, ClassSession, MorningTimeConfig } from './src/types.ts';
+
+const ANDROID_TOP_INSET =
+  Platform.OS === 'android' ? Math.max(RNStatusBar.currentHeight ?? 0, 36) : 0;
+
+function openExternalUrl(url: string): void {
+  Linking.openURL(url).catch(() => {
+    Alert.alert('Không mở được liên kết', 'Thiết bị không thể mở đường dẫn này.');
+  });
+}
 
 const MORNING_PRESETS: MorningTimeConfig[] = [
   { hour: 6, minute: 0 },
@@ -354,7 +365,7 @@ export default function App() {
 
               <Pressable
                 style={styles.linkBtn}
-                onPress={() => void Linking.openURL(EIU_FORGET_PASS_URL)}
+                onPress={() => openExternalUrl(EIU_FORGET_PASS_URL)}
               >
                 <Text style={styles.linkBtnText}>Quên / Chưa có mật khẩu AAO? Đặt qua email trường</Text>
               </Pressable>
@@ -380,7 +391,7 @@ export default function App() {
                 style={styles.primaryBtn}
                 onPress={() => {
                   setGoogleGuideOpen(false);
-                  void Linking.openURL(EIU_FORGET_PASS_URL);
+                  openExternalUrl(EIU_FORGET_PASS_URL);
                 }}
               >
                 <Text style={styles.primaryBtnText}>Mở trang đặt mật khẩu AAO</Text>
@@ -407,7 +418,8 @@ export default function App() {
             {session.studentId} • {cache?.semesterName || 'Đang tải học kỳ...'}
           </Text>
           <Text style={styles.syncMeta}>
-            Cập nhật: {formatSyncedAt(cache?.lastSyncedAt)} • Báo sáng {formatTimeConfig(morningTime)}
+            Cập nhật: {formatSyncedAt(cache?.lastSyncedAt)}
+            {cache ? ` • ${sessions.length} buổi học` : ''} • Báo sáng {formatTimeConfig(morningTime)}
           </Text>
         </View>
         <View style={styles.headerActions}>
@@ -501,15 +513,30 @@ export default function App() {
           <RefreshControl refreshing={syncing} onRefresh={() => void runSync(true)} tintColor="#005A9C" />
         }
       >
-        {dayClasses.length === 0 ? (
-          <View style={styles.emptyCard}>
-            <Text style={styles.emptyIcon}>🎉</Text>
-            <Text style={styles.emptyTitle}>Không có lịch học trong ngày này</Text>
-            <Text style={styles.emptySub}>
-              Kéo xuống để kiểm tra cập nhật mới từ cổng trường.
-            </Text>
-          </View>
-        ) : (
+        {dayClasses.length === 0 ? (() => {
+          const nextSession = sessions.find((s) => !s.isCancelled && s.date > selectedDate);
+          return (
+            <View style={styles.emptyCard}>
+              <Text style={styles.emptyIcon}>🎉</Text>
+              <Text style={styles.emptyTitle}>Không có lịch học trong ngày này</Text>
+              <Text style={styles.emptySub}>
+                {cache && sessions.length > 0
+                  ? `Đã tải ${sessions.length} buổi học của học kỳ này.`
+                  : 'Kéo xuống để kiểm tra cập nhật mới từ cổng trường.'}
+              </Text>
+              {nextSession ? (
+                <Pressable
+                  style={styles.jumpBtn}
+                  onPress={() => setSelectedDate(nextSession.date)}
+                >
+                  <Text style={styles.jumpBtnText}>
+                    Xem buổi học tiếp theo ({formatVietnameseDayLabel(getDayOfWeekFromYmd(nextSession.date))}, {formatShortDm(nextSession.date)}) →
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+          );
+        })() : (
           dayClasses.map((item) => <ClassCard key={item.sessionId} item={item} />)
         )}
       </ScrollView>
@@ -578,6 +605,7 @@ export default function App() {
 
 function ClassCard({ item }: { item: ClassSession }) {
   const accentColor = item.isCancelled ? '#DC2626' : item.isMakeup ? '#7C3AED' : '#005A9C';
+  const loc = parseClassLocation(item.room, item.campus);
   return (
     <View
       style={[
@@ -614,13 +642,51 @@ function ClassCard({ item }: { item: ClassSession }) {
         {item.subjectCode ? ` (${item.subjectCode})` : ''}
       </Text>
 
-      <View style={styles.detailRows}>
-        <Text style={styles.detailText}>
-          📍 Phòng: <Text style={styles.detailStrong}>{item.room || 'Chưa cập nhật'}</Text>
-          {item.campus ? ` • ${item.campus}` : ''}
+      <View
+        style={[
+          styles.locationBox,
+          item.isCancelled
+            ? styles.locationBoxCancelled
+            : loc.isOnline
+              ? styles.locationBoxOnline
+              : styles.locationBoxCampus,
+        ]}
+      >
+        <Text
+          style={[
+            styles.locationHeadline,
+            item.isCancelled
+              ? styles.locationTextCancelled
+              : loc.isOnline
+                ? styles.locationTextOnline
+                : styles.locationTextCampus,
+          ]}
+        >
+          {loc.isOnline ? '🌐' : '📍'} {loc.headline}
         </Text>
+        {loc.subline || loc.building ? (
+          <View style={styles.locationMetaRow}>
+            {loc.subline ? (
+              <Text
+                style={[
+                  styles.locationSubline,
+                  item.isCancelled && styles.locationTextCancelled,
+                ]}
+              >
+                {loc.subline}
+              </Text>
+            ) : null}
+            {loc.building ? (
+              <Text style={styles.locationCodeTag}>{item.room}</Text>
+            ) : null}
+          </View>
+        ) : null}
+      </View>
+
+      <View style={styles.detailRows}>
         {item.group ? <Text style={styles.detailText}>👥 Nhóm: {item.group}</Text> : null}
         {item.lecturer ? <Text style={styles.detailText}>👨‍🏫 GV: {item.lecturer}</Text> : null}
+        {item.note ? <Text style={styles.detailText}>📝 Ghi chú: {item.note}</Text> : null}
         {item.isCancelled && item.cancelReason ? (
           <Text style={styles.cancelReasonText}>Lý do nghỉ: {item.cancelReason}</Text>
         ) : null}
@@ -629,7 +695,7 @@ function ClassCard({ item }: { item: ClassSession }) {
       {item.onlineLink ? (
         <Pressable
           style={styles.onlineBtn}
-          onPress={() => void Linking.openURL(item.onlineLink)}
+          onPress={() => openExternalUrl(item.onlineLink)}
         >
           <Text style={styles.onlineBtnText}>Vào lớp học online ↗</Text>
         </Pressable>
@@ -650,7 +716,14 @@ const styles = StyleSheet.create({
   bootText: { fontSize: 15, color: '#334155', fontWeight: '500' },
 
   loginRoot: { flex: 1, backgroundColor: '#005A9C' },
-  loginContainer: { flexGrow: 1, justifyContent: 'center', padding: 20, gap: 20 },
+  loginContainer: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    paddingHorizontal: 20,
+    paddingBottom: 28,
+    paddingTop: Platform.OS === 'android' ? ANDROID_TOP_INSET + 16 : 20,
+    gap: 20,
+  },
   brandBanner: { paddingHorizontal: 4, gap: 6 },
   brandCode: { color: '#BAE6FD', fontSize: 13, fontWeight: '700', letterSpacing: 1.5 },
   brandTitle: { color: '#FFFFFF', fontSize: 30, fontWeight: '800' },
@@ -747,7 +820,7 @@ const styles = StyleSheet.create({
   topHeader: {
     backgroundColor: '#005A9C',
     paddingHorizontal: 16,
-    paddingTop: Platform.OS === 'android' ? 14 : 8,
+    paddingTop: Platform.OS === 'android' ? ANDROID_TOP_INSET + 10 : 10,
     paddingBottom: 14,
     flexDirection: 'row',
     alignItems: 'center',
@@ -828,7 +901,7 @@ const styles = StyleSheet.create({
   makeupDot: { backgroundColor: '#7C3AED' },
   classDotActive: { backgroundColor: '#FDE68A' },
 
-  listContent: { padding: 14, gap: 12, paddingBottom: 32 },
+  listContent: { padding: 14, gap: 12, paddingBottom: Platform.OS === 'android' ? 48 : 32 },
   emptyCard: {
     backgroundColor: '#FFFFFF',
     borderRadius: 16,
@@ -840,6 +913,14 @@ const styles = StyleSheet.create({
   emptyIcon: { fontSize: 34 },
   emptyTitle: { fontSize: 16, fontWeight: '700', color: '#1E293B', textAlign: 'center' },
   emptySub: { fontSize: 13, color: '#64748B', textAlign: 'center' },
+  jumpBtn: {
+    marginTop: 10,
+    backgroundColor: '#E0F2FE',
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  jumpBtnText: { color: '#0369A1', fontSize: 13, fontWeight: '700', textAlign: 'center' },
 
   card: {
     backgroundColor: '#FFFFFF',
@@ -883,6 +964,37 @@ const styles = StyleSheet.create({
   cancelBadgeText: { color: '#B91C1C', fontSize: 12, fontWeight: '700' },
   subjectTitle: { fontSize: 16, fontWeight: '700', color: '#0F172A', lineHeight: 22 },
   strikeText: { textDecorationLine: 'line-through', color: '#7F1D1D' },
+  locationBox: {
+    borderRadius: 10,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+    gap: 4,
+    marginTop: 2,
+    borderWidth: 1,
+  },
+  locationBoxCampus: { backgroundColor: '#EFF6FF', borderColor: '#BFDBFE' },
+  locationBoxOnline: { backgroundColor: '#ECFDF5', borderColor: '#A7F3D0' },
+  locationBoxCancelled: { backgroundColor: '#FEE2E2', borderColor: '#FECACA' },
+  locationHeadline: { fontSize: 14, fontWeight: '700', lineHeight: 19 },
+  locationTextCampus: { color: '#1E3A8A' },
+  locationTextOnline: { color: '#065F46' },
+  locationTextCancelled: { color: '#991B1B' },
+  locationMetaRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+  },
+  locationSubline: { fontSize: 12.5, color: '#334155', fontWeight: '500' },
+  locationCodeTag: {
+    fontSize: 11.5,
+    color: '#1E40AF',
+    backgroundColor: 'rgba(255,255,255,0.85)',
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 5,
+    fontWeight: '600',
+  },
   detailRows: { gap: 3, marginTop: 2 },
   detailText: { fontSize: 13.5, color: '#334155' },
   detailStrong: { fontWeight: '700', color: '#0F172A' },

@@ -15,6 +15,7 @@ import {
   wipeSavedPassword,
 } from './storage.ts';
 import {
+  TIMETABLE_CACHE_SCHEMA_VERSION,
   buildMorningSummaries,
   diffTimetableChanges,
   formatDateInHoChiMinh,
@@ -148,7 +149,11 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
       const expectedStudentId = activeSession.studentId;
       const previousCache = await loadCachedTimetable();
       const previousSessions =
-        previousCache && previousCache.studentId === expectedStudentId ? previousCache.sessions : null;
+        previousCache &&
+        previousCache.studentId === expectedStudentId &&
+        previousCache.schemaVersion === TIMETABLE_CACHE_SCHEMA_VERSION
+          ? previousCache.sessions
+          : null;
 
       const fetched = await fetchCurrentTimetable();
 
@@ -167,6 +172,7 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
         semesterName: fetched.semesterName,
         sessions: fetched.sessions,
         lastSyncedAt: new Date().toISOString(),
+        schemaVersion: TIMETABLE_CACHE_SCHEMA_VERSION,
       };
       await saveCachedTimetable(newCache);
       await setAuthExpiredNotified(false);

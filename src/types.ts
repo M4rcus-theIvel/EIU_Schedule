@@ -2,8 +2,10 @@ export interface EiuLoginResponse {
   access_token?: string;
   refresh_token?: string;
   idpc?: string | number | null;
+  IDDVPC?: string | number | null;
   userName?: string;
   name?: string;
+  FullName?: string | null;
   id?: string | number;
   principal?: string;
   roles?: string;
@@ -38,7 +40,7 @@ export interface EiuApiEnvelope<T> {
 }
 
 export interface EiuPeriodSlot {
-  tiet: number;
+  tiet: number | string;
   gio_bat_dau: string;
   gio_ket_thuc: string;
   phut_bat_dau?: number;
@@ -57,11 +59,13 @@ export interface EiuRawTimetableItem {
   ma_to_th?: string | null;
   ma_phong?: string | null;
   dia_chi_co_so?: string | null;
+  ten_dvpc?: string | null;
+  gc_kqdk?: string | null;
   ten_giang_vien?: string | null;
   ngay_hoc?: string | null;
-  thu_kieu_so?: number | null;
-  tiet_bat_dau?: number | null;
-  so_tiet?: number | null;
+  thu_kieu_so?: number | string | null;
+  tiet_bat_dau?: number | string | null;
+  so_tiet?: number | string | null;
   gio_bat_dau?: string | null;
   gio_ket_thuc?: string | null;
   is_day_bu?: boolean | null;
@@ -104,6 +108,17 @@ export interface ClassSession {
   isCancelled: boolean;
   cancelReason: string;
   onlineLink: string;
+  note?: string;
+}
+
+export interface ParsedClassLocation {
+  isOnline: boolean;
+  headline: string;
+  subline: string;
+  building: string;
+  floor: string;
+  roomName: string;
+  roomType: string;
 }
 
 export type TimetableChangeType =
@@ -136,6 +151,7 @@ export interface AuthSession {
   studentId: string;
   studentName: string;
   authMethod: AuthMethod;
+  authSchemaVersion?: number;
 }
 
 export interface SavedCredentials {
@@ -149,6 +165,7 @@ export interface CachedTimetable {
   semesterName: string;
   sessions: ClassSession[];
   lastSyncedAt: string;
+  schemaVersion?: number;
 }
 
 export interface MorningTimeConfig {
