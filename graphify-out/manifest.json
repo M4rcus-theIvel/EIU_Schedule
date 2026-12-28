@@ -1,8 +1,8 @@
 {
   "App.tsx": {
-    "mtime": 1798446091.7663932,
-    "seen": 1798446244.890619,
-    "ast_hash": "22ae71867d05980610b52536d5293aae",
+    "mtime": 1798448068.4585457,
+    "seen": 1798448099.3165057,
+    "ast_hash": "ecdfe1b64e31a007ba06c350e86fdaf1",
     "semantic_hash": ""
   },
   "app.config.js": {
@@ -30,9 +30,9 @@
     "semantic_hash": ""
   },
   "src/eiuApi.ts": {
-    "mtime": 1798445650.1698298,
-    "seen": 1798446244.890657,
-    "ast_hash": "047ea3e905d84e5b334b930567a03a03",
+    "mtime": 1798448046.3544874,
+    "seen": 1798448099.3165436,
+    "ast_hash": "3e8b1e55f59e7b4e181758ed17d649b1",
     "semantic_hash": ""
   },
   "src/notificationsAndSync.ts": {
@@ -144,9 +144,9 @@
     "semantic_hash": ""
   },
   "src/components/LiquidGlass.tsx": {
-    "mtime": 1798441738.8559415,
-    "seen": 1798441794.4892974,
-    "ast_hash": "68b3a3f63bc75005ef3c2752d48d1119",
+    "mtime": 1798448045.7935271,
+    "seen": 1798448099.3165298,
+    "ast_hash": "11d9ac9e46fe1509dfbd933f0295c7c8",
     "semantic_hash": ""
   },
   "src/components/WeekAgendaView.tsx": {
@@ -216,9 +216,9 @@
     "semantic_hash": ""
   },
   "src/components/registration/TimeSlotSearchView.tsx": {
-    "mtime": 1798445971.3060803,
-    "seen": 1798446244.8906543,
-    "ast_hash": "b07ba0e192fcbf67528ab97448a389ea",
+    "mtime": 1798448068.5723724,
+    "seen": 1798448099.3165407,
+    "ast_hash": "fc050d2737446bfc6f2bbb6940124cd8",
     "semantic_hash": ""
   },
   "src/components/registration/WeeklyScheduleGrid.tsx": {
@@ -228,21 +228,21 @@
     "semantic_hash": ""
   },
   "src/googleAuth.native.ts": {
-    "mtime": 1798445627.8710651,
-    "seen": 1798446244.8906584,
-    "ast_hash": "cb4e57115c814b38311cb2ed7a300f56",
+    "mtime": 1798448046.0871072,
+    "seen": 1798448099.3165448,
+    "ast_hash": "1d703899ad2404600f074752f78f4c73",
     "semantic_hash": ""
   },
   "src/googleAuth.ts": {
-    "mtime": 1798445627.7483323,
-    "seen": 1798446244.8906596,
-    "ast_hash": "e0e8b72e94ee18b6e45a1978e20cfad1",
+    "mtime": 1798448045.9406834,
+    "seen": 1798448099.3165462,
+    "ast_hash": "a11f491cdd63bb7be54d884636c06207",
     "semantic_hash": ""
   },
   "src/googleAuth.web.ts": {
-    "mtime": 1798445627.9928644,
-    "seen": 1798446244.890661,
-    "ast_hash": "d9cbb514f26fa598af87d3e16a11e328",
+    "mtime": 1798448046.2172506,
+    "seen": 1798448099.3165476,
+    "ast_hash": "5c475c5e815f2acc3872ff1be9e7ebd7",
     "semantic_hash": ""
   },
   "src/googleAuthErrors.ts": {
@@ -288,15 +288,15 @@
     "semantic_hash": ""
   },
   "src/registration/scheduleParser.ts": {
-    "mtime": 1798445773.237935,
-    "seen": 1798446244.8906736,
-    "ast_hash": "fbaf52e82678d31a2e992e5c20881d56",
+    "mtime": 1798448046.5054727,
+    "seen": 1798448099.3165617,
+    "ast_hash": "dfbd478388b8c835c3bca52f87865dda",
     "semantic_hash": ""
   },
   "src/registration/schedulerEngine.ts": {
-    "mtime": 1798445861.0782633,
-    "seen": 1798446244.8906748,
-    "ast_hash": "540a945cdbd4b0a4bcf76df4e49f966a",
+    "mtime": 1798448046.6476672,
+    "seen": 1798448099.3165631,
+    "ast_hash": "dba34b2e5489472200150a0bf9d7a9e4",
     "semantic_hash": ""
   },
   "src/registration/storage.ts": {
@@ -342,9 +342,9 @@
     "semantic_hash": ""
   },
   "tests/schedulerEngine.test.ts": {
-    "mtime": 1798446127.56593,
-    "seen": 1798446244.8906949,
-    "ast_hash": "ab5c0b087b7389431881abd717cd9ecd",
+    "mtime": 1798448068.726172,
+    "seen": 1798448099.3165846,
+    "ast_hash": "779f85945893dbe96d2225dc8dcef62a",
     "semantic_hash": ""
   },
   "package-lock.json": {

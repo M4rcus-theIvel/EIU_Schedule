@@ -44,9 +44,13 @@ import {
   GoogleAudienceRejectedError,
   GoogleCancelledError,
   GoogleNotConfiguredError,
+  ensureGoogleSigninConfigured,
+  getCustomGoogleWebClientId,
+  getEffectiveGoogleWebClientId,
   isGoogleSignInConfigured,
   loginWithGoogleInteractive,
   loginWithPassword,
+  saveCustomGoogleWebClientId,
 } from './src/eiuApi.ts';
 import {
   bumpSessionEpoch,
@@ -162,6 +166,8 @@ export default function App() {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [googleGuideOpen, setGoogleGuideOpen] = useState(false);
   const [googleGuideMessage, setGoogleGuideMessage] = useState('');
+  const [customGoogleClientId, setCustomGoogleClientId] = useState('');
+  const [googleConfigMsg, setGoogleConfigMsg] = useState('');
 
   const sessionRef = useRef<AuthSession | null>(null);
   sessionRef.current = session;
@@ -213,6 +219,11 @@ export default function App() {
 
   useEffect(() => {
     let mounted = true;
+    // Preload Google Sign-In SDK (GIS script on Web) before user clicks login button
+    ensureGoogleSigninConfigured();
+    if (Platform.OS === 'web') {
+      setCustomGoogleClientId(getCustomGoogleWebClientId());
+    }
     (async () => {
       const [storedSession, storedCache, storedMorning, storedTheme] = await Promise.all([
         loadAuthSession(),
@@ -568,23 +579,25 @@ export default function App() {
                 <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
                   Tài khoản / MSSV
                 </Text>
-                <TextInput
-                  style={[
-                    styles.input,
-                    {
-                      color: theme.textPrimary,
-                      backgroundColor: theme.inputBg,
-                      borderColor: theme.inputBorder,
-                    },
-                  ]}
-                  value={username}
-                  onChangeText={setUsername}
-                  placeholder="Ví dụ: 2431200164"
-                  placeholderTextColor={theme.textMuted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  editable={!authBusy}
-                />
+                <View style={styles.inputWrap}>
+                  <TextInput
+                    style={[
+                      styles.input,
+                      {
+                        color: theme.textPrimary,
+                        backgroundColor: theme.inputBg,
+                        borderColor: theme.inputBorder,
+                      },
+                    ]}
+                    value={username}
+                    onChangeText={setUsername}
+                    placeholder="Ví dụ: 2431200164"
+                    placeholderTextColor={theme.textMuted}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    editable={!authBusy}
+                  />
+                </View>
 
                 <Text style={[styles.inputLabel, { color: theme.textSecondary }]}>
                   Mật khẩu cổng AAO
@@ -696,6 +709,26 @@ export default function App() {
                   </Text>
                 </Pressable>
 
+                {Platform.OS === 'web' ? (
+                  <Pressable
+                    style={styles.linkBtn}
+                    onPress={() => {
+                      setGoogleConfigMsg('');
+                      setCustomGoogleClientId(getCustomGoogleWebClientId());
+                      setGoogleGuideMessage(
+                        isGoogleSignInConfigured()
+                          ? 'Đã phát hiện Google Web Client ID. Nếu popup báo lỗi origin_mismatch, hãy thêm origin bên dưới vào Authorized JavaScript origins trên Google Cloud Console.'
+                          : 'Chưa cấu hình Google Web Client ID. Dán Client ID loại Web application (*.apps.googleusercontent.com) bên dưới hoặc thêm vào file .env.',
+                      );
+                      setGoogleGuideOpen(true);
+                    }}
+                  >
+                    <Text style={[styles.linkBtnText, { color: theme.textMuted }]}>
+                      Cấu hình Google Sign-In trên Web (Client ID / Origin)
+                    </Text>
+                  </Pressable>
+                ) : null}
+
                 <Pressable
                   style={styles.linkBtn}
                   onPress={() => openExternalUrl(EIU_FORGET_PASS_URL)}
@@ -750,7 +783,91 @@ export default function App() {
                     3. Điền EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID & EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID khi
                     build (xem README.md)
                   </Text>
+                  {Platform.OS === 'web' ? (
+                    <>
+                      <Text style={[styles.guideStep, { color: theme.accentText }]} selectable>
+                        Origin Web hiện tại:{' '}
+                        {(globalThis as unknown as { location?: { origin?: string } }).location?.origin ||
+                          'http://localhost:8081'}
+                      </Text>
+                      <Text style={[styles.guideStep, { color: theme.textMuted }]} selectable>
+                        Client ID đang dùng: {getEffectiveGoogleWebClientId() || '(chưa có)'}
+                      </Text>
+                    </>
+                  ) : null}
                 </GlassSurface>
+                {Platform.OS === 'web' ? (
+                  <View style={styles.webClientConfigWrap}>
+                    <TextInput
+                      style={[
+                        styles.input,
+                        {
+                          color: theme.textPrimary,
+                          backgroundColor: theme.inputBg,
+                          borderColor: theme.inputBorder,
+                        },
+                      ]}
+                      value={customGoogleClientId}
+                      onChangeText={setCustomGoogleClientId}
+                      placeholder="Dán Web Client ID (*.apps.googleusercontent.com)"
+                      placeholderTextColor={theme.textMuted}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                    />
+                    {googleConfigMsg ? (
+                      <Text style={[styles.guideStep, { color: theme.tealText }]}>
+                        {googleConfigMsg}
+                      </Text>
+                    ) : null}
+                    <View style={styles.webClientBtnRow}>
+                      <Pressable
+                        style={[
+                          styles.secondaryBtn,
+                          styles.flex,
+                          {
+                            backgroundColor: theme.accentSoftBg,
+                            borderColor: theme.accentSoftBorder,
+                            borderWidth: 1,
+                          },
+                        ]}
+                        onPress={() => {
+                          try {
+                            saveCustomGoogleWebClientId(customGoogleClientId);
+                            setGoogleConfigMsg('Đã lưu Web Client ID và tải lại Google Sign-In!');
+                          } catch (err) {
+                            setGoogleConfigMsg(
+                              err instanceof Error ? err.message : 'Client ID không hợp lệ.',
+                            );
+                          }
+                        }}
+                      >
+                        <Text style={[styles.secondaryBtnText, { color: theme.accentText }]}>
+                          Lưu Client ID
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        style={[
+                          styles.secondaryBtn,
+                          {
+                            paddingHorizontal: 14,
+                            backgroundColor: theme.wellBg,
+                            borderColor: theme.wellBorder,
+                            borderWidth: 1,
+                          },
+                        ]}
+                        onPress={() => {
+                          saveCustomGoogleWebClientId('');
+                          setCustomGoogleClientId('');
+                          setGoogleConfigMsg('Đã quay về Client ID mặc định trong .env.');
+                        }}
+                      >
+                        <Text style={[styles.secondaryBtnText, { color: theme.textMuted }]}>
+                          Dùng mặc định
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : null}
                 <Pressable
                   onPress={() => {
                     setGoogleGuideOpen(false);
@@ -1513,13 +1630,17 @@ const styles = StyleSheet.create({
   brandSubtitle: { fontSize: 14, lineHeight: 20 },
   loginCardInner: { padding: 20, gap: 10 },
   inputLabel: { fontSize: 13, fontWeight: '600', marginTop: 2 },
+  inputWrap: { width: '100%' },
   input: {
     borderWidth: 1,
     borderRadius: 14,
     paddingHorizontal: 14,
     paddingVertical: 11,
+    minHeight: 46,
     fontSize: 15,
   },
+  webClientConfigWrap: { gap: 8 },
+  webClientBtnRow: { flexDirection: 'row', gap: 8 },
   passwordRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   eyeButton: {
     paddingHorizontal: 13,

@@ -1,5 +1,17 @@
 import { GoogleNotConfiguredError } from './googleAuthErrors';
 
+export function getEffectiveGoogleWebClientId(): string {
+  return '';
+}
+
+export function getCustomGoogleWebClientId(): string {
+  return '';
+}
+
+export function saveCustomGoogleWebClientId(_rawClientId: string): void {
+  // No-op fallback on non-web platforms
+}
+
 export function isGoogleSignInConfigured(): boolean {
   return false;
 }

@@ -384,11 +384,12 @@ export function doSectionsConflict(a: OpenCourseSection, b: OpenCourseSection): 
 
 export function getMeetingPeriods(meeting: SectionMeeting): number[] {
   const periods: number[] = [];
-  const startP = Math.max(1, Math.round((meeting.startMinutes - 450) / 30) + 1);
-  const countP = Math.max(1, Math.round((meeting.endMinutes - meeting.startMinutes) / 30));
-  for (let i = 0; i < countP; i++) {
-    const p = startP + i;
-    if (p >= 1 && p <= 28) periods.push(p);
+  if (meeting.endMinutes <= meeting.startMinutes) return periods;
+  // Floor start & ceil end so non-30-minute meetings still cover every overlapping slot
+  const startP = Math.max(1, Math.floor((meeting.startMinutes - 450) / 30) + 1);
+  const endP = Math.min(28, Math.ceil((meeting.endMinutes - 450) / 30));
+  for (let p = startP; p <= endP; p++) {
+    periods.push(p);
   }
   return periods;
 }

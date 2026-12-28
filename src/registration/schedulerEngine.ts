@@ -44,9 +44,12 @@ export function sectionFitsAllowedSlots(
   return true;
 }
 
+export type TimeSlotMatchMode = 'overlap_any' | 'fit_only';
+
 export function findSectionsFittingTimeFilter(params: {
   openSections: OpenCourseSection[];
   selectedSlots: TimeSlotCell[];
+  matchMode?: TimeSlotMatchMode;
   existingSections?: OpenCourseSection[];
   audit?: ReconciledAudit | null;
   onlyAuditRemaining?: boolean;
@@ -56,6 +59,7 @@ export function findSectionsFittingTimeFilter(params: {
   const {
     openSections,
     selectedSlots,
+    matchMode = 'overlap_any',
     existingSections = [],
     audit,
     onlyAuditRemaining = false,
@@ -91,8 +95,12 @@ export function findSectionsFittingTimeFilter(params: {
         return false;
       }
     }
-    if (allowedSet.size > 0 && !sectionFitsAllowedSlots(sec, allowedSet)) {
-      return false;
+    if (allowedSet.size > 0) {
+      const matched =
+        matchMode === 'fit_only'
+          ? sectionFitsAllowedSlots(sec, allowedSet)
+          : sectionHitsAnyBusySlot(sec, allowedSet);
+      if (!matched) return false;
     }
     for (const fixed of existingSections) {
       if (fixed.normalizedCode === sec.normalizedCode) return false;

@@ -1,7 +1,10 @@
 import { Platform } from 'react-native';
 import {
   ensureGoogleSigninConfigured,
+  getCustomGoogleWebClientId,
+  getEffectiveGoogleWebClientId,
   isGoogleSignInConfigured,
+  saveCustomGoogleWebClientId,
   signInInteractiveForAccessToken,
   signInSilentlyForAccessToken,
   signOutGoogleSafely,
@@ -51,7 +54,10 @@ export {
   GoogleCancelledError,
   GoogleNotConfiguredError,
   ensureGoogleSigninConfigured,
+  getCustomGoogleWebClientId,
+  getEffectiveGoogleWebClientId,
   isGoogleSignInConfigured,
+  saveCustomGoogleWebClientId,
   signOutGoogleSafely,
 };
 

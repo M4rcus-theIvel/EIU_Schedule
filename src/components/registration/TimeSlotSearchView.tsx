@@ -1,13 +1,20 @@
 import React, { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { findSectionsFittingTimeFilter } from '../../registration/schedulerEngine.ts';
+import {
+  findSectionsFittingTimeFilter,
+  type TimeSlotMatchMode,
+} from '../../registration/schedulerEngine.ts';
 import type {
   OpenCourseSection,
   ReconciledAudit,
   TimeSlotCell,
 } from '../../registration/types.ts';
 import type { AppTheme } from '../../theme.ts';
-import { formatVietnameseDayLabel } from '../../timetableLogic.ts';
+import {
+  eiuPeriodToTimeRange,
+  formatShortWeekdayLabel,
+  formatVietnameseDayLabel,
+} from '../../timetableLogic.ts';
 import { BellIcon, PinIcon } from '../Icons.tsx';
 import { GlassSurface } from '../LiquidGlass.tsx';
 import { WeeklyScheduleGrid } from './WeeklyScheduleGrid.tsx';
@@ -32,13 +39,16 @@ export function TimeSlotSearchView({
   onToggleWatchSection,
 }: TimeSlotSearchViewProps) {
   const [selectedSlots, setSelectedSlots] = useState<TimeSlotCell[]>([]);
+  const [matchMode, setMatchMode] = useState<TimeSlotMatchMode>('overlap_any');
   const [fitActiveDraft, setFitActiveDraft] = useState(false);
   const [onlyAuditRemaining, setOnlyAuditRemaining] = useState(true);
   const [onlyAvailableSeats, setOnlyAvailableSeats] = useState(false);
   const [includeEvening, setIncludeEvening] = useState(false);
+  const [showAllResults, setShowAllResults] = useState(false);
   const [query, setQuery] = useState('');
 
   const handleToggleSlot = (dayOfWeek: number, period: number) => {
+    setShowAllResults(false);
     setSelectedSlots((prev) => {
       const exists = prev.some((s) => s.dayOfWeek === dayOfWeek && s.period === period);
       if (exists) return prev.filter((s) => !(s.dayOfWeek === dayOfWeek && s.period === period));
@@ -46,11 +56,42 @@ export function TimeSlotSearchView({
     });
   };
 
+  const slotSummaryPills = useMemo(() => {
+    const byDay = new Map<number, number[]>();
+    for (const c of selectedSlots) {
+      const list = byDay.get(c.dayOfWeek) ?? [];
+      list.push(c.period);
+      byDay.set(c.dayOfWeek, list);
+    }
+    const pills: string[] = [];
+    for (const dow of [...byDay.keys()].sort((a, b) => a - b)) {
+      const ps = [...new Set(byDay.get(dow)!)].sort((a, b) => a - b);
+      let start = ps[0];
+      let end = ps[0];
+      const flush = () => {
+        const range = eiuPeriodToTimeRange(start, end - start + 1);
+        pills.push(`${formatShortWeekdayLabel(dow)} · ${range.startTime}–${range.endTime}`);
+      };
+      for (let i = 1; i < ps.length; i++) {
+        if (ps[i] === end + 1) {
+          end = ps[i];
+        } else {
+          flush();
+          start = ps[i];
+          end = ps[i];
+        }
+      }
+      flush();
+    }
+    return pills;
+  }, [selectedSlots]);
+
   const matching = useMemo(
     () =>
       findSectionsFittingTimeFilter({
         openSections,
         selectedSlots,
+        matchMode,
         existingSections: fitActiveDraft ? activeDraftSections : [],
         audit,
         onlyAuditRemaining,
@@ -60,6 +101,7 @@ export function TimeSlotSearchView({
     [
       openSections,
       selectedSlots,
+      matchMode,
       fitActiveDraft,
       activeDraftSections,
       audit,
@@ -68,6 +110,8 @@ export function TimeSlotSearchView({
       query,
     ],
   );
+
+  const visibleMatching = showAllResults ? matching : matching.slice(0, 50);
 
   return (
     <View style={styles.container}>
@@ -83,8 +127,21 @@ export function TimeSlotSearchView({
           ) : null}
         </View>
         <Text style={[styles.sub, { color: theme.textMuted }]}>
-          Chạm các ô thời gian bạn rảnh trên lưới 30 phút (chuẩn giờ EIU bắt đầu 07:30).
+          Chạm bất kỳ khung giờ nào trên lưới 30 phút (chuẩn giờ EIU bắt đầu 07:30) — mặc định hiện tất cả môn có buổi học diễn ra vào giờ đó.
         </Text>
+
+        {slotSummaryPills.length > 0 ? (
+          <View style={styles.chipRow}>
+            {slotSummaryPills.map((pill) => (
+              <View
+                key={pill}
+                style={[styles.slotSummaryPill, { backgroundColor: theme.tealSoftBg, borderColor: theme.tealSoftBorder }]}
+              >
+                <Text style={[styles.slotSummaryText, { color: theme.tealText }]}>{pill}</Text>
+              </View>
+            ))}
+          </View>
+        ) : null}
 
         <WeeklyScheduleGrid
           theme={theme}
@@ -96,6 +153,34 @@ export function TimeSlotSearchView({
         />
 
         <View style={styles.chipRow}>
+          <Pressable
+            onPress={() => setMatchMode('overlap_any')}
+            style={[
+              styles.chip,
+              {
+                backgroundColor: matchMode === 'overlap_any' ? theme.accentSoftBg : theme.wellBg,
+                borderColor: matchMode === 'overlap_any' ? theme.accent : theme.wellBorder,
+              },
+            ]}
+          >
+            <Text style={[styles.chipText, { color: matchMode === 'overlap_any' ? theme.accentText : theme.textSecondary }]}>
+              Có buổi vào giờ chọn
+            </Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setMatchMode('fit_only')}
+            style={[
+              styles.chip,
+              {
+                backgroundColor: matchMode === 'fit_only' ? theme.accentSoftBg : theme.wellBg,
+                borderColor: matchMode === 'fit_only' ? theme.accent : theme.wellBorder,
+              },
+            ]}
+          >
+            <Text style={[styles.chipText, { color: matchMode === 'fit_only' ? theme.accentText : theme.textSecondary }]}>
+              Chỉ nằm gọn trong ô chọn
+            </Text>
+          </Pressable>
           <Pressable
             onPress={() => setFitActiveDraft((p) => !p)}
             style={[
@@ -167,10 +252,12 @@ export function TimeSlotSearchView({
       </GlassSurface>
 
       <Text style={[styles.countLabel, { color: theme.textSecondary }]}>
-        Tìm thấy {matching.length} nhóm lớp phù hợp
+        {matching.length > visibleMatching.length
+          ? `Hiển thị ${visibleMatching.length} / ${matching.length} nhóm lớp phù hợp`
+          : `Tìm thấy ${matching.length} nhóm lớp phù hợp`}
       </Text>
 
-      {matching.slice(0, 40).map((sec) => {
+      {visibleMatching.map((sec) => {
         const watched = watchedIds.has(sec.idToHoc);
         const canWatch = sec.remainingSeats !== null;
         return (
@@ -257,6 +344,20 @@ export function TimeSlotSearchView({
           </GlassSurface>
         );
       })}
+
+      {matching.length > visibleMatching.length ? (
+        <Pressable
+          onPress={() => setShowAllResults(true)}
+          style={[
+            styles.showMoreBtn,
+            { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder },
+          ]}
+        >
+          <Text style={[styles.showMoreText, { color: theme.accentText }]}>
+            Xem tất cả {matching.length} nhóm lớp
+          </Text>
+        </Pressable>
+      ) : null}
     </View>
   );
 }
@@ -272,6 +373,16 @@ const styles = StyleSheet.create({
   chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
   chip: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999, borderWidth: 1 },
   chipText: { fontSize: 11, fontWeight: '700' },
+  slotSummaryPill: { paddingHorizontal: 9, paddingVertical: 4, borderRadius: 999, borderWidth: 1 },
+  slotSummaryText: { fontSize: 10.5, fontWeight: '800', fontVariant: ['tabular-nums'] },
+  showMoreBtn: {
+    borderRadius: 14,
+    borderWidth: 1,
+    paddingVertical: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  showMoreText: { fontSize: 12.5, fontWeight: '800' },
   input: { borderRadius: 14, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 9, fontSize: 13 },
   countLabel: { fontSize: 12, fontWeight: '700', paddingHorizontal: 4 },
   secCard: { padding: 12, flexDirection: 'row', gap: 8, alignItems: 'flex-start' },

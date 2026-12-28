@@ -55,24 +55,47 @@ function makeSection(
   };
 }
 
-test('findSectionsFittingTimeFilter returns only classes fitting painted slots', () => {
+test('findSectionsFittingTimeFilter defaults to overlap_any and supports fit_only mode', () => {
+  // Tuesday 14:30-15:00 = day 3, period 15 (startMinutes=870, endMinutes=900)
+  const slotTue1430 = [{ dayOfWeek: 3, period: 15 }];
+
+  const multiDay = makeSection('s-multi', 'CSE 201', '01', 3, 810, 930, 6); // Tue 13:30-15:30
+  multiDay.meetings.push({
+    ...multiDay.meetings[0],
+    dayOfWeek: 5, // + Thu 13:30-15:30
+  });
+
   const open = [
-    makeSection('s1', 'CSE 100', '01', 2, 450, 570, 5), // Mon 07:30-09:30 (periods 1..4)
-    makeSection('s2', 'CSE 103', '01', 4, 450, 570, 5), // Wed 07:30-09:30
-    makeSection('s3', 'CSE 104', '01', 2, 450, 570, 0), // Full
+    makeSection('s-4h', 'CSE 100', '01', 3, 780, 1020, 5), // Tue 13:00-17:00 (contains 14:30)
+    multiDay, // Tue+Thu 13:30-15:30 (overlaps Tue 14:30)
+    makeSection('s-exact', 'CSE 103', '01', 3, 870, 900, 5), // Tue 14:30-15:00 (fits strictly)
+    makeSection('s-morning', 'CSE 104', '01', 3, 450, 690, 5), // Tue morning
+    makeSection('s-wed', 'CSE 203', '01', 4, 870, 990, 5), // Wed afternoon
+    makeSection('s-full', 'CSE 204', '01', 3, 780, 1020, 0), // Full
   ];
 
-  const hits = findSectionsFittingTimeFilter({
+  // Default ('overlap_any'): returns ALL available classes that have a session at Tue 14:30
+  const overlapHits = findSectionsFittingTimeFilter({
     openSections: open,
-    selectedSlots: [
-      { dayOfWeek: 2, period: 1 },
-      { dayOfWeek: 2, period: 2 },
-      { dayOfWeek: 2, period: 3 },
-      { dayOfWeek: 2, period: 4 },
-    ],
+    selectedSlots: slotTue1430,
     onlyAvailableSeats: true,
   });
-  assert.deepEqual(hits.map((h) => h.idToHoc), ['s1']);
+  assert.deepEqual(
+    overlapHits.map((h) => h.idToHoc),
+    ['s-4h', 's-multi', 's-exact'],
+  );
+
+  // Explicit 'fit_only': returns ONLY classes fully contained inside the selected cells
+  const fitOnlyHits = findSectionsFittingTimeFilter({
+    openSections: open,
+    selectedSlots: slotTue1430,
+    matchMode: 'fit_only',
+    onlyAvailableSeats: true,
+  });
+  assert.deepEqual(
+    fitOnlyHits.map((h) => h.idToHoc),
+    ['s-exact'],
+  );
 });
 
 test('generateRecommendedSchedules honors pins, busy slots, free days, and attaches backups', () => {

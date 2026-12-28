@@ -11,6 +11,18 @@ const GOOGLE_IOS_CLIENT_ID = (process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || ''
 
 let googleConfigured = false;
 
+export function getEffectiveGoogleWebClientId(): string {
+  return GOOGLE_WEB_CLIENT_ID;
+}
+
+export function getCustomGoogleWebClientId(): string {
+  return '';
+}
+
+export function saveCustomGoogleWebClientId(_rawClientId: string): void {
+  // Android/iOS use build-time EXPO_PUBLIC_GOOGLE_*_CLIENT_ID values
+}
+
 export function isGoogleSignInConfigured(): boolean {
   if (Platform.OS === 'ios') {
     return Boolean(GOOGLE_IOS_CLIENT_ID);

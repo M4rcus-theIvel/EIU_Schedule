@@ -147,12 +147,20 @@ export function GlassSurface({
     <View style={[{ borderRadius: radius }, outerShadowStyle, style]}>
       <View
         style={[
-          styles.inner,
-          {
-            borderRadius: radius,
-            borderColor: resolvedBorder,
-          },
-          contentStyle,
+        styles.inner,
+        Platform.OS === 'web' ? styles.webInnerStack : undefined,
+        {
+          borderRadius: radius,
+          borderColor: resolvedBorder,
+        },
+        contentStyle,
+      ]}
+    >
+      <View
+        pointerEvents="none"
+        style={[
+          StyleSheet.absoluteFill,
+          Platform.OS === 'web' ? styles.webBackdrop : undefined,
         ]}
       >
         {usesLiveBlur ? (
@@ -182,7 +190,8 @@ export function GlassSurface({
             ]}
           />
         ) : null}
-        {children}
+      </View>
+      {children}
       </View>
     </View>
   );
@@ -192,6 +201,12 @@ const styles = StyleSheet.create({
   inner: {
     borderWidth: 1,
     overflow: 'hidden',
+  },
+  webInnerStack: {
+    zIndex: 0,
+  },
+  webBackdrop: {
+    zIndex: -1,
   },
   specularTop: {
     position: 'absolute',
