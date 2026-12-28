@@ -9,6 +9,8 @@
 
 > **Lưu ý về nền tảng chạy ngầm:** Hệ điều hành iOS/Android tự điều phối chu kỳ chạy ngầm theo pin & thói quen dùng máy (không cam kết đúng từng phút), nên cảnh báo thay đổi lịch có thể trễ theo chu kỳ OS. Riêng thông báo sáng 06:30 vẫn nổ đúng giờ kể cả khi tắt mạng nhờ được đặt lịch sẵn trong máy.
 
+> **Lưu ý về chứng chỉ SSL trên Android (`v1.0.1+`):** `plugins/withEiuTlsTrust.js` nhúng chứng chỉ gốc chính hãng **GlobalSign Root R46** (`certs/globalsign_root_r46.pem`) giới hạn riêng cho `eiu.edu.vn` (`cleartextTrafficPermitted="false"`) qua Android `network_security_config.xml`, vì máy chủ `aao.eiu.edu.vn` không gửi kèm cross-certificate R3 trên đường truyền. Sau khi thay đổi plugin/cấu hình native, cần build lại APK bằng `eas build -p android --profile apk`.
+
 ## Kiểm tra cục bộ
 
 ```powershell
@@ -26,9 +28,11 @@ eas login
 # Build APK cài trực tiếp lên Android (miễn phí)
 eas build -p android --profile apk
 
-# Build IPA cho iOS (cần tài khoản Apple Developer để ký ad-hoc/store, hoặc sideload)
+# Build IPA cho iOS (cần tài khoản Apple Developer để ký ad-hoc/store)
 eas build -p ios --profile preview
 ```
+
+> **Không có MacBook & không có tài khoản Apple Developer (\$99/năm)?** Xem hướng dẫn build **`EIU-TKB-unsigned.ipa` miễn phí bằng GitHub Actions** và cài lên iPhone từ Windows qua Sideloadly / SideStore / LiveContainer tại [IOS_SIDELOAD_GUIDE.md](./IOS_SIDELOAD_GUIDE.md).
 
 ## Cấu hình Đăng nhập Google (3 bước trên Google Cloud Console)
 

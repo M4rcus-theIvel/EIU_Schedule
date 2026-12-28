@@ -4,8 +4,10 @@
   "2": "eiuApi.ts",
   "3": "timetableLogic.ts",
   "4": "tsconfig.json",
-  "5": "types.ts",
+  "5": "withEiuTlsTrust.js",
   "6": "storage.ts",
-  "7": "EIU Thời Khóa Biểu (Android & iOS)",
-  "8": "app.config.js"
+  "7": "Bước 2 — Cài `.ipa` từ Windows lên iPhone bằng Apple ID miễn phí (\\$0)",
+  "8": "app.config.js",
+  "9": "with",
+  "10": "withIosFreeSideload.js"
 }

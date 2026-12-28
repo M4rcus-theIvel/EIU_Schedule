@@ -1,14 +1,26 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { joinByteSafeChunks, splitIntoByteSafeChunks } from '../src/secureChunking.ts';
 import {
+  AUTH_SESSION_SCHEMA_VERSION,
   addDaysYmd,
+  assertValidEiuEnvelope,
   buildMorningSummaries,
   diffTimetableChanges,
+  formatNetworkFetchError,
   generateUaHeader,
   getWeekDatesFromYmd,
+  normalizeOnlineLink,
   normalizeTimetableResponse,
+  parseAuthSessionFromLoginPayload,
+  parseClassLocation,
   parseEiuDateToYmd,
+  resolveEffectiveIdpc,
   selectActiveSemester,
 } from '../src/timetableLogic.ts';
 import type { ClassSession, EiuTimetableData } from '../src/types.ts';
@@ -242,4 +254,325 @@ test('buildMorningSummaries skips past times and cancelled-only days', () => {
   assert.match(plans[0].title, /1 môn học/);
   assert.match(plans[0].title, /dạy bù/i);
   assert.match(plans[0].body, /FIN 239/);
+});
+
+const EXPECTED_R46_SHA256 =
+  '4F:A3:12:6D:8D:3A:11:D1:C4:85:5A:4F:80:7C:BA:D6:CF:91:9D:3A:5A:88:B0:3B:EA:2C:63:72:D9:3C:40:C9';
+
+test('bundled GlobalSign Root R46 certificate has LF endings and exact SHA-256', () => {
+  const certPath = path.resolve(process.cwd(), 'certs', 'globalsign_root_r46.pem');
+  const pem = fs.readFileSync(certPath, 'utf8');
+  assert.equal(pem.includes('\r'), false);
+  const cert = new crypto.X509Certificate(pem);
+  assert.match(cert.subject, /CN=GlobalSign Root R46/);
+  assert.equal(cert.fingerprint256, EXPECTED_R46_SHA256);
+});
+
+test('withEiuTlsTrust configures Android manifest and writes TLS resources scoped to eiu.edu.vn', async () => {
+  const require = createRequire(import.meta.url);
+  const withEiuTlsTrust = require('../plugins/withEiuTlsTrust.js') as {
+    applyManifestNetworkSecurityConfig: (manifest: {
+      manifest: { application: Array<{ $: Record<string, string> }> };
+    }) => unknown;
+    writeAndroidTlsResources: (platformProjectRoot: string) => Promise<void>;
+  };
+
+  const mockManifest: {
+    manifest: { application: Array<{ $: Record<string, string> }> };
+  } = {
+    manifest: {
+      application: [{ $: { 'android:name': '.MainApplication' } }],
+    },
+  };
+  withEiuTlsTrust.applyManifestNetworkSecurityConfig(mockManifest);
+  assert.equal(
+    mockManifest.manifest.application[0].$['android:networkSecurityConfig'],
+    '@xml/network_security_config',
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eiu-tls-test-'));
+  try {
+    await withEiuTlsTrust.writeAndroidTlsResources(tmpDir);
+    const copiedPem = fs.readFileSync(
+      path.join(tmpDir, 'app', 'src', 'main', 'res', 'raw', 'globalsign_root_r46.pem'),
+      'utf8',
+    );
+    const origPem = fs.readFileSync(
+      path.resolve(process.cwd(), 'certs', 'globalsign_root_r46.pem'),
+      'utf8',
+    );
+    assert.equal(copiedPem, origPem);
+
+    const xml = fs.readFileSync(
+      path.join(tmpDir, 'app', 'src', 'main', 'res', 'xml', 'network_security_config.xml'),
+      'utf8',
+    );
+    assert.match(xml, /cleartextTrafficPermitted="false"/);
+    assert.match(xml, /<domain includeSubdomains="true">eiu\.edu\.vn<\/domain>/);
+    assert.match(xml, /<certificates src="@raw\/globalsign_root_r46" \/>/);
+    assert.match(xml, /<certificates src="system" \/>/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('parseAuthSessionFromLoginPayload and formatNetworkFetchError handle live edge cases', () => {
+  const fallbackIdpc = parseAuthSessionFromLoginPayload(
+    {
+      access_token: ' tok ',
+      userName: ' 2431200164 ',
+      name: '   ',
+      FullName: 'Trần Văn A',
+      idpc: '',
+      IDDVPC: 42,
+    },
+    'password',
+    'fallback',
+  );
+  assert.equal(fallbackIdpc.accessToken, 'tok');
+  assert.equal(fallbackIdpc.studentId, '2431200164');
+  assert.equal(fallbackIdpc.studentName, 'Trần Văn A');
+  assert.equal(fallbackIdpc.idpc, '0');
+  assert.equal(fallbackIdpc.authSchemaVersion, AUTH_SESSION_SCHEMA_VERSION);
+
+  const explicitIdpc = parseAuthSessionFromLoginPayload(
+    {
+      access_token: 'tok',
+      idpc: '3',
+      IDDVPC: 42,
+    },
+    'password',
+    '2431200164',
+  );
+  assert.equal(explicitIdpc.idpc, '3');
+
+  const numericZeroIdpc = parseAuthSessionFromLoginPayload(
+    {
+      access_token: 'tok',
+      idpc: 0,
+      IDDVPC: 42,
+    },
+    'password',
+    '2431200164',
+  );
+  assert.equal(numericZeroIdpc.idpc, '0');
+
+  // Legacy v1.0.1 session (without authSchemaVersion) falls back to '0' to recover from IDDVPC bug
+  assert.equal(resolveEffectiveIdpc({ idpc: '42' }), '0');
+  assert.equal(resolveEffectiveIdpc({ idpc: '3', authSchemaVersion: AUTH_SESSION_SCHEMA_VERSION }), '3');
+
+  assert.throws(() =>
+    parseAuthSessionFromLoginPayload({ access_token: '   ', message: 'Invalid login' }, 'password', 'u'),
+  );
+
+  const msg = formatNetworkFetchError(new TypeError('Network request failed'));
+  assert.match(msg, /aao\.eiu\.edu\.vn/);
+  assert.match(msg, /Network request failed/);
+  assert.equal(/v?\d+\.\d+\.\d+/.test(msg), false);
+});
+
+test('recurring id_tkb across weeks and same-day sessions all survive without overwriting', () => {
+  const sample: EiuTimetableData = {
+    ds_tiet_trong_ngay: [
+      { tiet: '1', gio_bat_dau: '07:30', gio_ket_thuc: '08:00' },
+      { tiet: '4', gio_bat_dau: '09:00', gio_ket_thuc: '09:30' },
+      { tiet: '5', gio_bat_dau: '09:30', gio_ket_thuc: '10:00' },
+      { tiet: '8', gio_bat_dau: '11:00', gio_ket_thuc: '11:30' },
+      { tiet: null as unknown as string, gio_bat_dau: '00:00', gio_ket_thuc: '00:00' },
+      { tiet: '', gio_bat_dau: '00:00', gio_ket_thuc: '00:00' },
+    ],
+    ds_tuan_tkb: [
+      {
+        tuan_hoc_ky: 17,
+        ngay_bat_dau: '28/12/2026',
+        ngay_ket_thuc: '03/01/2027',
+        ds_thoi_khoa_bieu: [
+          {
+            id_tkb: '9001',
+            id_to_hoc: 'csw303',
+            ma_mon: 'CSW 303',
+            ten_mon: 'Software Engineering',
+            ma_phong: 'ONLINE 2-ONLINE 2',
+            ngay_hoc: '2026-12-28T00:00:00',
+            thu_kieu_so: '2',
+            tiet_bat_dau: '1',
+            so_tiet: '4',
+          },
+          {
+            id_tkb: '9001',
+            id_to_hoc: 'csw303',
+            ma_mon: 'CSW 303',
+            ten_mon: 'Software Engineering',
+            ma_phong: '218.B08-Phòng học nhỏ',
+            ngay_hoc: '2026-12-28T00:00:00',
+            thu_kieu_so: '2',
+            tiet_bat_dau: '5',
+            so_tiet: '4',
+          },
+        ],
+      },
+      {
+        tuan_hoc_ky: 18,
+        ngay_bat_dau: '04/01/2027',
+        ngay_ket_thuc: '10/01/2027',
+        ds_thoi_khoa_bieu: [
+          {
+            id_tkb: '9001',
+            id_to_hoc: 'csw303',
+            ma_mon: 'CSW 303',
+            ten_mon: 'Software Engineering',
+            ma_phong: 'ONLINE 2-ONLINE 2',
+            ngay_hoc: '01/04/2027', // ambiguous slash date disambiguated by week bounds 04/01..10/01
+            thu_kieu_so: 2,
+            tiet_bat_dau: 1,
+            so_tiet: 4,
+          },
+          {
+            id_tkb: '9002',
+            id_to_hoc: 'csw304',
+            ma_mon: 'CSW 304',
+            ten_mon: 'Front-end Development',
+            ma_phong: '405.B08-Phòng học vừa',
+            ngay_hoc: null, // derived from week start + (thu_kieu_so - 2) -> Tue 2027-01-05
+            thu_kieu_so: 3,
+            tiet_bat_dau: 11,
+            so_tiet: 4,
+            gc_kqdk: 'Mang laptop',
+            link_hoc_online: 'meet.google.com/abc-defg-hij',
+          },
+        ],
+      },
+    ],
+  };
+
+  const sessions = normalizeTimetableResponse(sample);
+  assert.equal(sessions.length, 4);
+  assert.deepEqual(
+    sessions.map((s) => `${s.date}@${s.startPeriod}:${s.subjectCode}`),
+    [
+      '2026-12-28@1:CSW 303',
+      '2026-12-28@5:CSW 303',
+      '2027-01-04@1:CSW 303',
+      '2027-01-05@11:CSW 304',
+    ],
+  );
+  assert.equal(sessions[0].startTime, '07:30');
+  assert.equal(sessions[1].endTime, '11:30');
+  assert.equal(sessions[3].note, 'Mang laptop');
+  assert.equal(sessions[3].onlineLink, 'https://meet.google.com/abc-defg-hij');
+});
+
+test('date validation rejects impossible dates without Date rollover and supports US slash / ASP.NET dates', () => {
+  assert.equal(parseEiuDateToYmd('02/31/2026'), '');
+  assert.equal(parseEiuDateToYmd('31/02/2026'), '');
+  assert.equal(parseEiuDateToYmd('2026-02-31'), '');
+  assert.equal(parseEiuDateToYmd('12/28/2026 12:00:00 AM'), '2026-12-28');
+  assert.equal(parseEiuDateToYmd('/Date(1798386776000)/'), '2026-12-27');
+});
+
+test('normalizeOnlineLink blocks unsafe schemes and preserves https URLs', () => {
+  assert.equal(normalizeOnlineLink('javascript:alert(1)'), '');
+  assert.equal(normalizeOnlineLink('intent://open'), '');
+  assert.equal(normalizeOnlineLink('https://meet.google.com/xyz'), 'https://meet.google.com/xyz');
+  assert.equal(normalizeOnlineLink('meet.google.com/abc-defg-hij'), 'https://meet.google.com/abc-defg-hij');
+  assert.equal(normalizeOnlineLink('   '), '');
+});
+
+test('parseClassLocation decodes EIU buildings, floors, online labels, and empty rooms', () => {
+  const b08 = parseClassLocation('218.B08-Phòng học nhỏ');
+  assert.equal(b08.isOnline, false);
+  assert.equal(b08.building, 'Tòa B08');
+  assert.equal(b08.floor, 'Tầng 2');
+  assert.equal(b08.headline, 'Tòa B08 • Tầng 2 • Phòng 218');
+  assert.equal(b08.subline, 'Phòng học nhỏ');
+
+  const dup = parseClassLocation('218.b08-218.B08');
+  assert.equal(dup.building, 'Tòa B08');
+  assert.equal(dup.roomType, '');
+
+  const lab = parseClassLocation('401.B08-LAB Máy tính');
+  assert.equal(lab.headline, 'Tòa B08 • Tầng 4 • Phòng 401');
+  assert.equal(lab.subline, 'LAB Máy tính');
+
+  const bamboo = parseClassLocation('BAMBOO.B08');
+  assert.equal(bamboo.headline, 'Tòa B08 • Phòng BAMBOO');
+  assert.equal(bamboo.floor, '');
+
+  const onlineDup = parseClassLocation('ONLINE 2-ONLINE 2');
+  assert.equal(onlineDup.isOnline, true);
+  assert.equal(onlineDup.headline, 'Học trực tuyến (ONLINE 2)');
+
+  const onlineDash = parseClassLocation('ONLINE-2');
+  assert.equal(onlineDash.isOnline, true);
+  assert.equal(onlineDash.headline, 'Học trực tuyến (ONLINE-2)');
+
+  const empty = parseClassLocation('');
+  assert.equal(empty.headline, 'Chưa xếp phòng học');
+});
+
+test('assertValidEiuEnvelope rejects error envelopes and passes valid payloads', () => {
+  assert.throws(() => assertValidEiuEnvelope({ result: false, message: 'Denied' }, 'fallback'), /Denied/);
+  assert.throws(() => assertValidEiuEnvelope({ code: 400, error: 'Bad' }, 'fallback'), /Bad/);
+  assert.throws(() => assertValidEiuEnvelope({ result: true, code: 200, data: null }, 'fallback'), /fallback/);
+  assert.deepEqual(assertValidEiuEnvelope({ result: true, code: 200, data: { ok: 1 } }, 'fallback'), { ok: 1 });
+});
+
+test('withIosFreeSideload strips aps-environment by default and patches Podfile idempotently', () => {
+  const require = createRequire(import.meta.url);
+  const withIosFreeSideload = require('../plugins/withIosFreeSideload.js') as {
+    stripUnsupportedFreeEntitlements: (
+      entitlements: Record<string, unknown>,
+      enableRemotePush?: boolean,
+    ) => Record<string, unknown>;
+    injectUnsignedPodfilePostInstall: (contents: string) => string;
+  };
+
+  const stripped = withIosFreeSideload.stripUnsupportedFreeEntitlements(
+    {
+      'aps-environment': 'development',
+      'com.apple.security.application-groups': ['group.test'],
+    },
+    false,
+  );
+  assert.equal('aps-environment' in stripped, false);
+  assert.deepEqual(stripped['com.apple.security.application-groups'], ['group.test']);
+
+  const kept = withIosFreeSideload.stripUnsupportedFreeEntitlements(
+    { 'aps-environment': 'development' },
+    true,
+  );
+  assert.equal(kept['aps-environment'], 'development');
+
+  const samplePodfile = [
+    "target 'App' do",
+    '  post_install do |installer|',
+    '    react_native_post_install(installer)',
+    '  end',
+    'end',
+    '',
+  ].join('\n');
+  const once = withIosFreeSideload.injectUnsignedPodfilePostInstall(samplePodfile);
+  assert.match(once, /ENV\['EXPO_IOS_UNSIGNED'\] == '1'/);
+  assert.match(once, /CODE_SIGNING_ALLOWED/);
+  const twice = withIosFreeSideload.injectUnsignedPodfilePostInstall(once);
+  assert.equal(twice, once);
+});
+
+test('GitHub Actions unsigned iOS IPA workflow uses LF and SIGPIPE-safe verification', () => {
+  const workflowPath = path.resolve(
+    process.cwd(),
+    '.github',
+    'workflows',
+    'build-ios-unsigned.yml',
+  );
+  const yml = fs.readFileSync(workflowPath, 'utf8');
+  assert.equal(yml.includes('\r'), false);
+  assert.match(yml, /permissions:\s*\n\s*contents:\s*read/);
+  assert.match(yml, /EXPO_IOS_UNSIGNED:\s*'1'/);
+  assert.match(yml, /-workspace "\$WORKSPACE"/);
+  assert.match(yml, /-scheme "\$SCHEME"/);
+  assert.match(yml, /CODE_SIGNING_ALLOWED=NO/);
+  assert.match(yml, /zip -qry "\$GITHUB_WORKSPACE\/EIU-TKB-unsigned\.ipa" Payload/);
+  assert.match(yml, /ipa_contents\.txt/);
+  assert.equal(yml.includes('grep -q'), false);
 });

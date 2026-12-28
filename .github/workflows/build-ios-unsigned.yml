@@ -1,0 +1,100 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      EXPO_NO_TELEMETRY: '1'
+      EXPO_IOS_UNSIGNED: '1'
+      CI: '1'
+      EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID: ${{ vars.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || '' }}
+      EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ vars.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || '' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run typecheck and unit tests
+        run: npm run typecheck && npm test
+
+      - name: Expo prebuild iOS (clean)
+        run: npx expo prebuild --platform ios --clean --no-install
+
+      - name: Install CocoaPods
+        run: |
+          printf 'export NODE_BINARY="%s"\n' "$(command -v node)" > ios/.xcode.env.local
+          command -v pod >/dev/null 2>&1 || brew install cocoapods
+          cd ios
+          pod install
+
+      - name: Build unsigned Release .app (iphoneos)
+        run: |
+          cd ios
+          shopt -s nullglob
+          workspaces=( *.xcworkspace )
+          if [ ${#workspaces[@]} -eq 0 ]; then
+            echo "No .xcworkspace found in ios/"
+            exit 1
+          fi
+          WORKSPACE="${workspaces[0]}"
+          SCHEME="${WORKSPACE%.xcworkspace}"
+          echo "Building workspace=$WORKSPACE scheme=$SCHEME"
+          xcodebuild build \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            COMPILER_INDEX_STORE_ENABLE=NO
+
+      - name: Package and verify unsigned IPA
+        run: |
+          shopt -s nullglob
+          apps=( "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/"*.app )
+          if [ ${#apps[@]} -ne 1 ]; then
+            echo "Expected exactly 1 built .app bundle, found ${#apps[@]}: ${apps[*]}"
+            exit 1
+          fi
+          APP_PATH="${apps[0]}"
+          APP_BASENAME="$(basename "$APP_PATH")"
+          test -f "$APP_PATH/Info.plist"
+          test -s "$APP_PATH/main.jsbundle"
+          rm -rf "$RUNNER_TEMP/ipa_stage"
+          mkdir -p "$RUNNER_TEMP/ipa_stage/Payload"
+          cp -a "$APP_PATH" "$RUNNER_TEMP/ipa_stage/Payload/$APP_BASENAME"
+          cd "$RUNNER_TEMP/ipa_stage"
+          zip -qry "$GITHUB_WORKSPACE/EIU-TKB-unsigned.ipa" Payload
+          unzip -l "$GITHUB_WORKSPACE/EIU-TKB-unsigned.ipa" > "$RUNNER_TEMP/ipa_contents.txt"
+          grep -Fq "Payload/${APP_BASENAME}/Info.plist" "$RUNNER_TEMP/ipa_contents.txt"
+          grep -Fq "Payload/${APP_BASENAME}/main.jsbundle" "$RUNNER_TEMP/ipa_contents.txt"
+          ls -lh "$GITHUB_WORKSPACE/EIU-TKB-unsigned.ipa"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EIU-TKB-ios-unsigned-ipa
+          path: EIU-TKB-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error

@@ -1,20 +1,20 @@
 {
   "App.tsx": {
-    "mtime": 1798388957.364028,
-    "seen": 1798389151.777566,
-    "ast_hash": "a3f7e3c643133a6a62cd4f2eccf04147",
+    "mtime": 1798398520.4524977,
+    "seen": 1798398578.915465,
+    "ast_hash": "795735a3685f6802d82687d3e6524765",
     "semantic_hash": ""
   },
   "app.config.js": {
-    "mtime": 1798388816.486314,
-    "seen": 1798389151.7775738,
-    "ast_hash": "0783cfb1b77d8a067f03b691f3dfd7f0",
+    "mtime": 1798399870.8434868,
+    "seen": 1798399903.0761862,
+    "ast_hash": "6a32d04d309c5a1617b057accecae23c",
     "semantic_hash": ""
   },
   "eas.json": {
-    "mtime": 1798388816.584993,
-    "seen": 1798389151.7775779,
-    "ast_hash": "3733ec5e51703c0d6a1f09fa21b5b0a0",
+    "mtime": 1798396022.937478,
+    "seen": 1798396104.3184128,
+    "ast_hash": "d6d17f095c051368a7bee5ff07325d1e",
     "semantic_hash": ""
   },
   "index.ts": {
@@ -24,21 +24,21 @@
     "semantic_hash": ""
   },
   "package.json": {
-    "mtime": 1798389069.9132192,
-    "seen": 1798389151.777581,
-    "ast_hash": "57337308afaff18f6caf8a24b66c5d51",
+    "mtime": 1798398520.122884,
+    "seen": 1798398578.91548,
+    "ast_hash": "a36a4d2af3990cc543216f64168ec68f",
     "semantic_hash": ""
   },
   "src/eiuApi.ts": {
-    "mtime": 1798389088.879302,
-    "seen": 1798389151.7775824,
-    "ast_hash": "9d45a03f70ae2c5ff037ec107e8cc7f5",
+    "mtime": 1798398519.8502338,
+    "seen": 1798398578.9154835,
+    "ast_hash": "4b131b3345ae21c346100b719de50019",
     "semantic_hash": ""
   },
   "src/notificationsAndSync.ts": {
-    "mtime": 1798388957.172995,
-    "seen": 1798389151.7775838,
-    "ast_hash": "9e83d635f3af21459cecc776bb7cb90a",
+    "mtime": 1798398519.9770646,
+    "seen": 1798398578.915485,
+    "ast_hash": "f6c4208aa9979c863442ff96b4fd5b4b",
     "semantic_hash": ""
   },
   "src/secureChunking.ts": {
@@ -48,27 +48,27 @@
     "semantic_hash": ""
   },
   "src/storage.ts": {
-    "mtime": 1798388956.9508612,
-    "seen": 1798389151.7775865,
-    "ast_hash": "5fc4aa0738b4bde0f9633dc5105db4b8",
+    "mtime": 1798398519.6837986,
+    "seen": 1798398578.9154878,
+    "ast_hash": "6815b83a0a910ad116820a508d735c92",
     "semantic_hash": ""
   },
   "src/timetableLogic.ts": {
-    "mtime": 1798388886.2177799,
-    "seen": 1798389151.7775877,
-    "ast_hash": "d3db1d5d21e78398298437a5fa264f00",
+    "mtime": 1798398519.5420525,
+    "seen": 1798398578.915489,
+    "ast_hash": "a4d280e0621c26a6d5f27a9067ecd70d",
     "semantic_hash": ""
   },
   "src/types.ts": {
-    "mtime": 1798388886.0094886,
-    "seen": 1798389151.777589,
-    "ast_hash": "094956f20ce825dcef77b84e6e25ff81",
+    "mtime": 1798398519.3831196,
+    "seen": 1798398578.9154904,
+    "ast_hash": "9eaf7956d684811db957c60eee02cd36",
     "semantic_hash": ""
   },
   "tests/timetableLogic.test.ts": {
-    "mtime": 1798388886.3398602,
-    "seen": 1798389151.7775908,
-    "ast_hash": "f700316fe454bef8d10b55937f9543af",
+    "mtime": 1798399871.5131724,
+    "seen": 1798399903.0762067,
+    "ast_hash": "2f0628827b7c744c3285d7aa20f2d0b2",
     "semantic_hash": ""
   },
   "tsconfig.json": {
@@ -84,9 +84,9 @@
     "semantic_hash": ""
   },
   "README.md": {
-    "mtime": 1798388816.869584,
-    "seen": 1798389151.7775946,
-    "ast_hash": "4d4b45695d00b850e4ecbe68d8d518cf",
+    "mtime": 1798399871.391431,
+    "seen": 1798399903.0762122,
+    "ast_hash": "a10cf433223253059a5d1ac73bbcef10",
     "semantic_hash": ""
   },
   "assets/adaptive-icon.png": {
@@ -99,6 +99,30 @@
     "mtime": 1798388828.132139,
     "seen": 1798389151.7775974,
     "ast_hash": "2f1237b8c9f584daceb58a7bd2ed3486",
+    "semantic_hash": ""
+  },
+  "plugins/withEiuTlsTrust.js": {
+    "mtime": 1798396035.9846392,
+    "seen": 1798396104.318423,
+    "ast_hash": "0039dab2b655dbc4c99e7c002adac618",
+    "semantic_hash": ""
+  },
+  ".github/workflows/build-ios-unsigned.yml": {
+    "mtime": 1798399871.1176445,
+    "seen": 1798399903.0761747,
+    "ast_hash": "c2ab6353518fa9895f63df91c2eee4e9",
+    "semantic_hash": ""
+  },
+  "plugins/withIosFreeSideload.js": {
+    "mtime": 1798399870.7056544,
+    "seen": 1798399903.076196,
+    "ast_hash": "fa7ec6283219c359238cee8be58ad6c1",
+    "semantic_hash": ""
+  },
+  "IOS_SIDELOAD_GUIDE.md": {
+    "mtime": 1798399871.2558906,
+    "seen": 1798399903.0762107,
+    "ast_hash": "b291ad61668a279c4afe3b6a1dd745a8",
     "semantic_hash": ""
   },
   "package-lock.json": {
