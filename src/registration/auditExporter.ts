@@ -378,6 +378,8 @@ export function buildStyledAuditXlsxBytes(input: AuditExportInput): Uint8Array {
     const progressText = `${blSum.block.title}   —   ${
       blSum.block.kind === 'elective_bucket' ? 'Tự chọn' : 'Bắt buộc'
     }: đạt ${blSum.earnedCredits}/${blSum.targetCredits} TC${
+      blSum.waitingGradeCredits > 0 ? ` (Đợi điểm: ${blSum.waitingGradeCredits} TC)` : ''
+    }${
       blSum.missingSubGroups.length > 0 ? ` (Còn thiếu: ${blSum.missingSubGroups.join(', ')})` : ''
     }`;
     s1.addMergedRow(progressText, 11, 3, 21);

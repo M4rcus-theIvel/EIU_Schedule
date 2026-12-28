@@ -3,8 +3,8 @@ import { formatDateInHoChiMinh } from '../timetableLogic.ts';
 import type { ClassSession } from '../types.ts';
 import {
   CIT_LEGACY_ADVISORY_PREREQS,
-  EQUIVALENT_COURSE_GROUPS,
   attachTransitiveUnlockCounts,
+  getEquivalentCourseCodes,
   normalizeCourseCode,
   parsePrerequisiteText,
 } from './builtInAuditPresets.ts';
@@ -373,28 +373,22 @@ export function buildAuditFromAaoCtdt(
   });
 }
 
-function buildEquivalentLookup(): Map<string, string[]> {
-  const map = new Map<string, Set<string>>();
-  for (const group of EQUIVALENT_COURSE_GROUPS) {
-    const normalized = group.map((c) => normalizeCourseCode(c)).filter(Boolean);
-    for (const c of normalized) {
-      if (!map.has(c)) map.set(c, new Set());
-      for (const other of normalized) {
-        if (other !== c) map.get(c)!.add(other);
-      }
-    }
-  }
-  const out = new Map<string, string[]>();
-  for (const [k, set] of map.entries()) out.set(k, [...set]);
-  return out;
+function getMatchingCodes(code: string): string[] {
+  return getEquivalentCourseCodes(code);
 }
 
-const EQUIV_MAP = buildEquivalentLookup();
-
-function getMatchingCodes(code: string): string[] {
-  const norm = normalizeCourseCode(code);
-  const eq = EQUIV_MAP.get(norm) ?? [];
-  return [norm, ...eq];
+export function isWaitingCourseEstimatedPass(
+  courseCode: string,
+  globalDefault: boolean,
+  overrides?: Record<string, boolean>,
+): boolean {
+  if (overrides) {
+    for (const candidate of getEquivalentCourseCodes(courseCode)) {
+      const val = overrides[candidate];
+      if (typeof val === 'boolean') return val;
+    }
+  }
+  return globalDefault;
 }
 
 interface NormalizedGradeAttempt {
@@ -605,6 +599,8 @@ export function reconcileAudit(params: {
   openSections: OpenCourseSection[];
   overrides: CourseManualOverrideMap;
   ieltsScore: number;
+  estimateWaitingGradeAsPass?: boolean;
+  waitingGradePassOverrides?: Record<string, boolean>;
   nowIso?: string;
   todayYmd?: string;
 }): ReconciledAudit {
@@ -616,6 +612,8 @@ export function reconcileAudit(params: {
     openSections,
     overrides,
     ieltsScore,
+    estimateWaitingGradeAsPass = true,
+    waitingGradePassOverrides = {},
     nowIso = new Date().toISOString(),
   } = params;
   const todayYmd = params.todayYmd || formatDateInHoChiMinh(new Date(nowIso));
@@ -693,6 +691,10 @@ export function reconcileAudit(params: {
     return false;
   };
 
+  const isCodeWaitingGradeEstimatedPass = (courseCode: string): boolean =>
+    isCodeWaitingGrade(courseCode) &&
+    isWaitingCourseEstimatedPass(courseCode, estimateWaitingGradeAsPass, waitingGradePassOverrides);
+
   const isCodeEverStudied = (courseCode: string): boolean => {
     if (isCodePassedOrWaived(courseCode) || isCodeInProgress(courseCode) || isCodeWaitingGrade(courseCode)) {
       return true;
@@ -733,8 +735,18 @@ export function reconcileAudit(params: {
     }
   }
   const sequenceCompleted = new Map<string, boolean>();
+  const sequenceProjectedCompleted = new Map<string, boolean>();
   for (const [seqKey, members] of sequenceMembers.entries()) {
     sequenceCompleted.set(seqKey, members.every((m) => isCodePassedOrWaived(m)));
+    sequenceProjectedCompleted.set(
+      seqKey,
+      members.every(
+        (m) =>
+          isCodePassedOrWaived(m) ||
+          isCodeInProgress(m) ||
+          isCodeWaitingGradeEstimatedPass(m),
+      ),
+    );
   }
 
   const blockSummaries: ReconciledBlockSummary[] = [];
@@ -742,6 +754,7 @@ export function reconcileAudit(params: {
   let totalEarnedCredits = 0;
   let totalInProgressCredits = 0;
   let totalWaitingGradeCredits = 0;
+  let totalEstimatedWaitingCredits = 0;
   let totalWaivedCredits = 0;
 
   for (const block of program.blocks) {
@@ -749,7 +762,10 @@ export function reconcileAudit(params: {
     let blockEarned = 0;
     let blockInProgress = 0;
     let blockWaitingGrade = 0;
+    let blockEstimatedWaiting = 0;
+    let blockProjectedCredits = 0;
     const satisfiedSubGroups = new Set<string>();
+    const projectedSubGroups = new Set<string>();
 
     for (const row of block.courses) {
       const override = findOverride(row.code);
@@ -757,8 +773,14 @@ export function reconcileAudit(params: {
       const openStats = getOpenStats(row.code);
       const inProg = isCodeInProgress(row.code);
       const waitingGrade = isCodeWaitingGrade(row.code);
+      const isEstimatedPass = waitingGrade
+        ? isWaitingCourseEstimatedPass(row.code, estimateWaitingGradeAsPass, waitingGradePassOverrides)
+        : undefined;
       const seqDone = row.coupledSequenceGroup
         ? sequenceCompleted.get(row.coupledSequenceGroup) ?? false
+        : true;
+      const seqProjectedDone = row.coupledSequenceGroup
+        ? sequenceProjectedCompleted.get(row.coupledSequenceGroup) ?? false
         : true;
 
       const blockedReasons: string[] = [];
@@ -772,19 +794,31 @@ export function reconcileAudit(params: {
         const satisfied = atom.anyOf.some((req) => {
           if (atom.kind === 'prereq') return isCodePassedOrWaived(req);
           if (atom.kind === 'prior_study') return isCodeEverStudied(req);
-          // coreq (SH): passed, waived, in-progress, waiting grade, OR open this term
+          // coreq (SH): passed, waived, in-progress, waiting estimated pass, OR open this term
           return (
             isCodePassedOrWaived(req) ||
             isCodeInProgress(req) ||
-            isCodeWaitingGrade(req) ||
+            isCodeWaitingGradeEstimatedPass(req) ||
             isCodeOpenThisTerm(req)
           );
         });
         if (!satisfied) {
           if (atom.kind === 'prereq') {
-            const waitingMatches = atom.anyOf.filter((req) => isCodeWaitingGrade(req));
-            if (waitingMatches.length > 0) {
-              advisoryWarnings.push(`Đợi điểm TQ: ${waitingMatches.join(' / ')}`);
+            const estimatedWaiting = atom.anyOf.filter((req) => isCodeWaitingGradeEstimatedPass(req));
+            if (estimatedWaiting.length > 0) {
+              advisoryWarnings.push(`Đợi điểm TQ: ${estimatedWaiting.join(' / ')}`);
+              continue;
+            }
+            const unestimatedWaiting = atom.anyOf.filter(
+              (req) => isCodeWaitingGrade(req) && !isCodeWaitingGradeEstimatedPass(req),
+            );
+            if (unestimatedWaiting.length > 0) {
+              const msg = `Thiếu ${unestimatedWaiting.join(' / ')} (đợi điểm - đang tắt ước lượng Pass)`;
+              if (atom.source === 'enriched_advisory' || row.advisoryPrerequisites) {
+                advisoryWarnings.push(msg);
+              } else {
+                blockedReasons.push(msg);
+              }
               continue;
             }
           }
@@ -804,17 +838,36 @@ export function reconcileAudit(params: {
         if (seqDone) blockEarned += row.credits;
         totalWaivedCredits += row.credits;
         if (row.subGroup) satisfiedSubGroups.add(row.subGroup);
+        if (seqProjectedDone) {
+          blockProjectedCredits += row.credits;
+          if (row.subGroup) projectedSubGroups.add(row.subGroup);
+        }
       } else if (override?.status === 'passed' || grade?.passed === true) {
         status = 'passed';
         if (seqDone) blockEarned += row.credits;
         if (row.subGroup) satisfiedSubGroups.add(row.subGroup);
+        if (seqProjectedDone) {
+          blockProjectedCredits += row.credits;
+          if (row.subGroup) projectedSubGroups.add(row.subGroup);
+        }
       } else if (inProg) {
         status = 'in_progress';
         blockInProgress += row.credits;
+        if (seqProjectedDone) {
+          blockProjectedCredits += row.credits;
+          if (row.subGroup) projectedSubGroups.add(row.subGroup);
+        }
       } else if (waitingGrade) {
         status = 'waiting_grade';
         // 0 credits added to earned or current-term in-progress totals
         blockWaitingGrade += row.credits;
+        if (isEstimatedPass) {
+          blockEstimatedWaiting += row.credits;
+          if (seqProjectedDone) {
+            blockProjectedCredits += row.credits;
+            if (row.subGroup) projectedSubGroups.add(row.subGroup);
+          }
+        }
       } else if (grade?.passed === false) {
         status = 'failed_retake';
       } else if (blockedReasons.length > 0) {
@@ -830,6 +883,7 @@ export function reconcileAudit(params: {
         blockId: block.id,
         blockTitle: block.title,
         blockKind: block.kind,
+        sectionTitle: block.sectionTitle,
         status,
         matchedCourseCode: grade?.code,
         grade10: grade?.grade10 ?? null,
@@ -843,20 +897,64 @@ export function reconcileAudit(params: {
         availableSeatSectionCount: openStats.available,
         isSequenceComplete: row.coupledSequenceGroup ? seqDone : undefined,
         isBlockCompleted: false,
+        isEffectivelyBlockCompleted: false,
+        isRedundantElectiveSubGroup: false,
+        isEstimatedPass,
         manualOverride: override,
       });
     }
 
     const missingSubGroups = block.requiredSubGroups.filter((g) => !satisfiedSubGroups.has(g));
+    const projectedMissingSubGroups = block.requiredSubGroups.filter((g) => !projectedSubGroups.has(g));
     const targetCredits =
       block.minCredits > 0
         ? block.minCredits
         : block.courses.reduce((s, r) => s + r.credits, 0);
+
+    const minCreditsForSubGroup = (groupName: string): number => {
+      let min = Number.POSITIVE_INFINITY;
+      for (const r of block.courses) {
+        if (r.subGroup === groupName && r.credits > 0 && r.credits < min) {
+          min = r.credits;
+        }
+      }
+      return Number.isFinite(min) ? min : 4;
+    };
+
+    const reservedSubGroupCredits = projectedMissingSubGroups.reduce(
+      (sum, g) => sum + minCreditsForSubGroup(g),
+      0,
+    );
+    const creditGap = Math.max(0, targetCredits - blockProjectedCredits);
     const isCompleted = blockEarned >= targetCredits && missingSubGroups.length === 0;
+    const isEffectivelyCompleted =
+      blockProjectedCredits >= targetCredits && projectedMissingSubGroups.length === 0;
+    const remainingMandatoryCredits = coursesOut.reduce((sum, c) => {
+      const covered =
+        c.status === 'passed' ||
+        c.status === 'waived' ||
+        c.status === 'in_progress' ||
+        (c.status === 'waiting_grade' && c.isEstimatedPass !== false);
+      return covered ? sum : sum + c.row.credits;
+    }, 0);
+    const remainingCreditsNeeded = isEffectivelyCompleted
+      ? 0
+      : block.kind === 'elective_bucket'
+        ? Math.max(creditGap, reservedSubGroupCredits)
+        : remainingMandatoryCredits;
+    const nonRequiredSubGroupBudget = Math.max(0, creditGap - reservedSubGroupCredits);
 
     for (const c of coursesOut) {
       c.isBlockCompleted = isCompleted;
-      // Mark remaining un-taken courses in completed elective buckets as `elective_completed_excess`
+      c.isEffectivelyBlockCompleted = isEffectivelyCompleted;
+      c.isRedundantElectiveSubGroup =
+        block.kind === 'elective_bucket' &&
+        !isEffectivelyCompleted &&
+        projectedMissingSubGroups.length > 0 &&
+        (!c.row.subGroup || !projectedMissingSubGroups.includes(c.row.subGroup)) &&
+        c.row.credits > nonRequiredSubGroupBudget;
+
+      // Mark remaining un-taken courses in officially completed elective buckets as `elective_completed_excess`
       if (
         block.kind === 'elective_bucket' &&
         isCompleted &&
@@ -870,6 +968,7 @@ export function reconcileAudit(params: {
     totalEarnedCredits += cappedEarned;
     totalInProgressCredits += blockInProgress;
     totalWaitingGradeCredits += blockWaitingGrade;
+    totalEstimatedWaitingCredits += blockEstimatedWaiting;
 
     blockSummaries.push({
       block,
@@ -877,9 +976,14 @@ export function reconcileAudit(params: {
       earnedCredits: blockEarned,
       inProgressCredits: blockInProgress,
       waitingGradeCredits: blockWaitingGrade,
+      estimatedWaitingCredits: blockEstimatedWaiting,
+      projectedCredits: blockProjectedCredits,
+      remainingCreditsNeeded,
       targetCredits,
       isCompleted,
+      isEffectivelyCompleted,
       missingSubGroups,
+      projectedMissingSubGroups,
     });
     allCourses.push(...coursesOut);
   }
@@ -891,6 +995,7 @@ export function reconcileAudit(params: {
     totalEarnedCredits,
     totalInProgressCredits,
     totalWaitingGradeCredits,
+    totalEstimatedWaitingCredits,
     totalWaivedCredits,
     totalRequiredCredits: program.totalRequiredCredits,
     transcript,

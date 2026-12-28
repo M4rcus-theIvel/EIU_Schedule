@@ -21,9 +21,14 @@ import {
   fetchStudentCtdt,
   fetchStudentGrades,
 } from '../../registration/aaoRegistrationApi.ts';
-import { buildAuditFromAaoCtdt, reconcileAudit } from '../../registration/auditParser.ts';
+import {
+  buildAuditFromAaoCtdt,
+  isWaitingCourseEstimatedPass,
+  reconcileAudit,
+} from '../../registration/auditParser.ts';
 import {
   getBuiltInAuditProgram,
+  getEquivalentCourseCodes,
   normalizeCourseCode,
 } from '../../registration/builtInAuditPresets.ts';
 import { deriveCanonicalSemesterKey } from '../../registration/schedulerEngine.ts';
@@ -310,6 +315,11 @@ export function RegistrationHubView({
       .map((s) => s.normalizedCode);
   }, [currentSessions, offerings?.isLiveRegistrationOpen, registeredSections, todayYmd]);
 
+  const showExcessElectivesOfCompletedGroups =
+    userState.preferences.showExcessElectivesOfCompletedGroups === true;
+  const estimateWaitingGradeAsPass = userState.preferences.estimateWaitingGradeAsPass !== false;
+  const waitingGradePassOverrides = userState.waitingGradePassOverrides ?? {};
+
   const reconciledAudit = useMemo(() => {
     if (!activeProgram) return null;
     return reconcileAudit({
@@ -320,6 +330,8 @@ export function RegistrationHubView({
       openSections: offerings?.sections ?? [],
       overrides: userState.manualOverrides,
       ieltsScore: userState.ieltsScore,
+      estimateWaitingGradeAsPass,
+      waitingGradePassOverrides,
       todayYmd,
     });
   }, [
@@ -330,6 +342,8 @@ export function RegistrationHubView({
     offerings,
     userState.manualOverrides,
     userState.ieltsScore,
+    estimateWaitingGradeAsPass,
+    waitingGradePassOverrides,
     todayYmd,
   ]);
 
@@ -348,16 +362,49 @@ export function RegistrationHubView({
     [userState.dismissedCoursesBySemester, semesterDismissKey],
   );
 
-  const includeCompletedGroupCourses = userState.preferences.includeCompletedGroupCourses === true;
-
-  const handleToggleIncludeCompletedGroups = () => {
+  const handleToggleShowExcessElectives = () => {
     persistState((prev) => ({
       ...prev,
       preferences: {
         ...prev.preferences,
-        includeCompletedGroupCourses: !(prev.preferences.includeCompletedGroupCourses === true),
+        showExcessElectivesOfCompletedGroups: !(
+          prev.preferences.showExcessElectivesOfCompletedGroups === true
+        ),
       },
     }));
+  };
+
+  const handleToggleGlobalEstimateWaitingPass = () => {
+    persistState((prev) => ({
+      ...prev,
+      preferences: {
+        ...prev.preferences,
+        estimateWaitingGradeAsPass: !(prev.preferences.estimateWaitingGradeAsPass !== false),
+      },
+      waitingGradePassOverrides: {},
+    }));
+  };
+
+  const handleToggleSingleWaitingCoursePass = (courseCode: string) => {
+    const norm = normalizeCourseCode(courseCode);
+    if (!norm) return;
+    persistState((prev) => {
+      const globalDefault = prev.preferences.estimateWaitingGradeAsPass !== false;
+      const current = isWaitingCourseEstimatedPass(
+        norm,
+        globalDefault,
+        prev.waitingGradePassOverrides,
+      );
+      const nextOverrides = { ...(prev.waitingGradePassOverrides ?? {}) };
+      for (const eq of getEquivalentCourseCodes(norm)) {
+        delete nextOverrides[eq];
+      }
+      nextOverrides[norm] = !current;
+      return {
+        ...prev,
+        waitingGradePassOverrides: nextOverrides,
+      };
+    });
   };
 
   const handleDismissCourseThisSemester = (courseCode: string) => {
@@ -635,9 +682,12 @@ export function RegistrationHubView({
             ieltsScore={userState.ieltsScore}
             pinnedCodes={userState.preferences.pinnedCourseCodes}
             overrides={userState.manualOverrides}
-            includeCompletedGroupCourses={includeCompletedGroupCourses}
+            showExcessElectivesOfCompletedGroups={showExcessElectivesOfCompletedGroups}
+            estimateWaitingGradeAsPass={estimateWaitingGradeAsPass}
             dismissedCourseCodes={dismissedCourseCodes}
-            onToggleIncludeCompletedGroups={handleToggleIncludeCompletedGroups}
+            onToggleShowExcessElectives={handleToggleShowExcessElectives}
+            onToggleGlobalEstimateWaitingPass={handleToggleGlobalEstimateWaitingPass}
+            onToggleSingleWaitingCoursePass={handleToggleSingleWaitingCoursePass}
             onDismissCourse={handleDismissCourseThisSemester}
             onRestoreDismissedCourse={handleRestoreDismissedCourse}
             onRestoreAllDismissedCourses={handleRestoreAllDismissedCourses}
@@ -658,7 +708,7 @@ export function RegistrationHubView({
             openSections={offerings?.sections ?? []}
             activeDraftSections={activeDraftSections}
             watchedIds={watchedIds}
-            includeCompletedGroupCourses={includeCompletedGroupCourses}
+            showExcessElectivesOfCompletedGroups={showExcessElectivesOfCompletedGroups}
             dismissedCourseCodes={dismissedCourseCodes}
             onAddSectionToDraft={handleAddSectionToDraft}
             onToggleWatchSection={(sec) => void handleToggleWatch(sec)}
@@ -671,8 +721,11 @@ export function RegistrationHubView({
             audit={reconciledAudit}
             openSections={offerings?.sections ?? []}
             preferences={userState.preferences}
+            estimateWaitingGradeAsPass={estimateWaitingGradeAsPass}
             dismissedCourseCodes={dismissedCourseCodes}
-            onToggleIncludeCompletedGroups={handleToggleIncludeCompletedGroups}
+            onToggleShowExcessElectives={handleToggleShowExcessElectives}
+            onToggleGlobalEstimateWaitingPass={handleToggleGlobalEstimateWaitingPass}
+            onToggleSingleWaitingCoursePass={handleToggleSingleWaitingCoursePass}
             onDismissCourse={handleDismissCourseThisSemester}
             onRestoreDismissedCourse={handleRestoreDismissedCourse}
             onRestoreAllDismissedCourses={handleRestoreAllDismissedCourses}

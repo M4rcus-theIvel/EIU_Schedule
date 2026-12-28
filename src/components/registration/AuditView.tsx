@@ -52,9 +52,12 @@ interface AuditViewProps {
   ieltsScore: number;
   pinnedCodes: string[];
   overrides: CourseManualOverrideMap;
-  includeCompletedGroupCourses: boolean;
+  showExcessElectivesOfCompletedGroups: boolean;
+  estimateWaitingGradeAsPass: boolean;
   dismissedCourseCodes: string[];
-  onToggleIncludeCompletedGroups: () => void;
+  onToggleShowExcessElectives: () => void;
+  onToggleGlobalEstimateWaitingPass: () => void;
+  onToggleSingleWaitingCoursePass: (courseCode: string) => void;
   onDismissCourse: (courseCode: string) => void;
   onRestoreDismissedCourse: (courseCode: string) => void;
   onRestoreAllDismissedCourses: () => void;
@@ -67,8 +70,8 @@ interface AuditViewProps {
   onResetPlanningData: () => Promise<void>;
 }
 
-function getStatusBadge(status: ReconciledCourse['status'], theme: AppTheme) {
-  switch (status) {
+function getStatusBadge(course: ReconciledCourse, theme: AppTheme) {
+  switch (course.status) {
     case 'passed':
       return { label: 'Đã học', bg: theme.successSoftBg, border: theme.successSoftBorder, text: theme.successText };
     case 'waived':
@@ -76,7 +79,9 @@ function getStatusBadge(status: ReconciledCourse['status'], theme: AppTheme) {
     case 'in_progress':
       return { label: 'Đang học', bg: theme.accentSoftBg, border: theme.accentSoftBorder, text: theme.accentText };
     case 'waiting_grade':
-      return { label: 'Đang đợi điểm', bg: theme.makeupSoftBg, border: theme.makeupSoftBorder, text: theme.makeupText };
+      return course.isEstimatedPass === false
+        ? { label: 'Đợi điểm (giả định rớt)', bg: theme.dangerSoftBg, border: theme.dangerSoftBorder, text: theme.dangerText }
+        : { label: 'Đang đợi điểm', bg: theme.makeupSoftBg, border: theme.makeupSoftBorder, text: theme.makeupText };
     case 'failed_retake':
       return { label: 'Học lại', bg: theme.makeupSoftBg, border: theme.makeupSoftBorder, text: theme.makeupText };
     case 'eligible_open':
@@ -99,9 +104,12 @@ export function AuditView({
   customTemplates,
   ieltsScore,
   pinnedCodes,
-  includeCompletedGroupCourses,
+  showExcessElectivesOfCompletedGroups,
+  estimateWaitingGradeAsPass,
   dismissedCourseCodes,
-  onToggleIncludeCompletedGroups,
+  onToggleShowExcessElectives,
+  onToggleGlobalEstimateWaitingPass,
+  onToggleSingleWaitingCoursePass,
   onDismissCourse,
   onRestoreDismissedCourse,
   onRestoreAllDismissedCourses,
@@ -128,6 +136,19 @@ export function AuditView({
   const [importing, setImporting] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [showDismissedList, setShowDismissedList] = useState(false);
+  const [expandedExcessBlockIds, setExpandedExcessBlockIds] = useState<Record<string, boolean>>({});
+
+  const waitingGradeCourses = useMemo(() => {
+    if (!audit) return [];
+    const seen = new Set<string>();
+    return audit.allCourses.filter((c) => {
+      if (c.status !== 'waiting_grade') return false;
+      const code = normalizeCourseCode(c.row.code);
+      if (seen.has(code)) return false;
+      seen.add(code);
+      return true;
+    });
+  }, [audit]);
 
   const pinnedSet = useMemo(
     () => new Set(pinnedCodes.map((c) => normalizeCourseCode(c))),
@@ -255,24 +276,25 @@ export function AuditView({
             return (
               c.openSectionCount > 0 &&
               isAuditCourseSuggestible(c, {
-                includeCompletedGroupCourses,
+                showExcessElectivesOfCompletedGroups,
                 dismissedSet,
                 pinnedSet,
               })
             );
           }
           if (filter === 'remaining') {
-            if (dismissedSet.has(normalizeCourseCode(c.row.code))) return false;
+            return isAuditCourseSuggestible(c, {
+              showExcessElectivesOfCompletedGroups,
+              dismissedSet,
+              pinnedSet,
+            });
+          }
+          if (filter === 'blocked') {
             return (
-              c.status === 'eligible_open' ||
-              c.status === 'eligible_closed' ||
-              c.status === 'failed_retake' ||
-              (includeCompletedGroupCourses &&
-                c.status === 'elective_completed_excess' &&
-                c.blockedReasons.length === 0)
+              c.status === 'blocked_prereq' &&
+              (showExcessElectivesOfCompletedGroups || !c.isEffectivelyBlockCompleted)
             );
           }
-          if (filter === 'blocked') return c.status === 'blocked_prereq';
           if (filter === 'done') {
             return (
               c.status === 'passed' ||
@@ -283,10 +305,50 @@ export function AuditView({
           }
           return true;
         });
-        return { ...bl, filteredCourses: items };
+
+        let visibleCourses = items;
+        let hiddenExcessCount = 0;
+        const canCollapseExcess =
+          filter === 'all' &&
+          !q &&
+          !showExcessElectivesOfCompletedGroups &&
+          bl.block.kind === 'elective_bucket' &&
+          bl.isEffectivelyCompleted;
+        const isExpanded = Boolean(expandedExcessBlockIds[bl.block.id]);
+
+        if (canCollapseExcess) {
+          const takenOrActive = items.filter(
+            (c) =>
+              c.status === 'passed' ||
+              c.status === 'waived' ||
+              c.status === 'in_progress' ||
+              c.status === 'waiting_grade' ||
+              c.status === 'failed_retake',
+          );
+          hiddenExcessCount = Math.max(0, items.length - takenOrActive.length);
+          if (!isExpanded && hiddenExcessCount > 0) {
+            visibleCourses = takenOrActive;
+          }
+        }
+
+        return {
+          ...bl,
+          filteredCourses: visibleCourses,
+          hiddenExcessCount,
+          canCollapseExcess,
+          isExcessExpanded: isExpanded,
+        };
       })
-      .filter((bl) => bl.filteredCourses.length > 0);
-  }, [audit, dismissedSet, filter, includeCompletedGroupCourses, pinnedSet, searchText]);
+      .filter((bl) => bl.filteredCourses.length > 0 || bl.hiddenExcessCount > 0);
+  }, [
+    audit,
+    dismissedSet,
+    expandedExcessBlockIds,
+    filter,
+    pinnedSet,
+    searchText,
+    showExcessElectivesOfCompletedGroups,
+  ]);
 
   const progressPct = audit && audit.totalRequiredCredits > 0
     ? Math.min(100, Math.round((audit.totalEarnedCredits / audit.totalRequiredCredits) * 100))
@@ -517,6 +579,66 @@ export function AuditView({
         </View>
       ) : null}
 
+      {/* Waiting-grade Pass estimation bar */}
+      {waitingGradeCourses.length > 0 ? (
+        <GlassSurface theme={theme} variant="card" radius={20} contentStyle={styles.cardPad}>
+          <View style={styles.rowBetween}>
+            <Text style={[styles.metaLabel, { color: theme.textPrimary }]}>
+              Ước lượng Pass môn đang đợi điểm ({waitingGradeCourses.length}):
+            </Text>
+            <Pressable
+              onPress={onToggleGlobalEstimateWaitingPass}
+              style={[
+                styles.filterChip,
+                {
+                  backgroundColor: estimateWaitingGradeAsPass ? theme.tealSoftBg : theme.wellBg,
+                  borderColor: estimateWaitingGradeAsPass ? theme.teal : theme.wellBorder,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.filterText,
+                  { color: estimateWaitingGradeAsPass ? theme.tealText : theme.textSecondary },
+                ]}
+              >
+                {estimateWaitingGradeAsPass ? '✓ Mặc định: Pass' : '○ Mặc định: Chưa Pass'}
+              </Text>
+            </Pressable>
+          </View>
+          <Text style={[styles.presetSub, { color: theme.textMuted }]}>
+            Bật để tạm cộng tín chỉ vào nhóm (ẩn nhóm đã đủ dự kiến) và tạm mở môn tiên quyết. Không thay đổi TC đạt chính thức ({audit?.totalEarnedCredits ?? 0}/{audit?.totalRequiredCredits ?? 0} TC).
+          </Text>
+          <View style={styles.dismissedChipWrap}>
+            {waitingGradeCourses.map((c) => {
+              const estPass = c.isEstimatedPass !== false;
+              return (
+                <Pressable
+                  key={c.row.code}
+                  onPress={() => onToggleSingleWaitingCoursePass(c.row.code)}
+                  style={[
+                    styles.restoreChip,
+                    {
+                      backgroundColor: estPass ? theme.successSoftBg : theme.dangerSoftBg,
+                      borderColor: estPass ? theme.successSoftBorder : theme.dangerSoftBorder,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.restoreChipText,
+                      { color: estPass ? theme.successText : theme.dangerText },
+                    ]}
+                  >
+                    {estPass ? '✓' : '○'} {c.row.code} ({c.row.credits} TC)
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        </GlassSurface>
+      ) : null}
+
       {/* Search & Filter */}
       <View style={styles.filterWrap}>
         <TextInput
@@ -560,26 +682,36 @@ export function AuditView({
           })}
         </ScrollView>
 
-        {filter === 'open' || filter === 'remaining' ? (
+        {filter === 'open' || filter === 'remaining' || filter === 'blocked' ? (
           <View style={styles.suggestionControls}>
             <View style={styles.suggestionToggleRow}>
               <Pressable
-                onPress={onToggleIncludeCompletedGroups}
+                onPress={onToggleShowExcessElectives}
                 style={[
                   styles.filterChip,
                   {
-                    backgroundColor: includeCompletedGroupCourses ? theme.tealSoftBg : theme.wellBg,
-                    borderColor: includeCompletedGroupCourses ? theme.teal : theme.wellBorder,
+                    backgroundColor: showExcessElectivesOfCompletedGroups
+                      ? theme.makeupSoftBg
+                      : theme.tealSoftBg,
+                    borderColor: showExcessElectivesOfCompletedGroups
+                      ? theme.makeupSoftBorder
+                      : theme.teal,
                   },
                 ]}
               >
                 <Text
                   style={[
                     styles.filterText,
-                    { color: includeCompletedGroupCourses ? theme.tealText : theme.textSecondary },
+                    {
+                      color: showExcessElectivesOfCompletedGroups
+                        ? theme.makeupText
+                        : theme.tealText,
+                    },
                   ]}
                 >
-                  {includeCompletedGroupCourses ? '✓ Hiện cả nhóm đã đủ TC' : 'Hiện cả nhóm đã đủ TC'}
+                  {showExcessElectivesOfCompletedGroups
+                    ? '⚠ Đang hiện môn tự chọn dư (Bấm để ẩn)'
+                    : 'Đang ẩn nhóm đủ TC'}
                 </Text>
               </Pressable>
 
@@ -647,17 +779,29 @@ export function AuditView({
           </Text>
         </GlassSurface>
       ) : (
-        filteredBlocks.map((bl) => (
+        filteredBlocks.map((bl) => {
+          const projectedDelta = Math.max(0, bl.projectedCredits - bl.earnedCredits);
+          const progressText =
+            !bl.isCompleted && bl.isEffectivelyCompleted
+              ? `${bl.earnedCredits}/${bl.targetCredits} TC (+${projectedDelta} TC dự kiến → Đủ)`
+              : `${bl.earnedCredits}/${bl.targetCredits} TC`;
+          const progressColor = bl.isCompleted
+            ? theme.success
+            : bl.isEffectivelyCompleted
+              ? theme.teal
+              : theme.accent;
+
+          return (
           <GlassSurface key={bl.block.id} theme={theme} variant="card" radius={20} contentStyle={styles.blockPad}>
             <View style={styles.blockHeader}>
               <Text style={[styles.blockTitle, { color: theme.textPrimary }]}>
                 {bl.block.title}
               </Text>
-              <Text style={[styles.blockProgress, { color: bl.isCompleted ? theme.success : theme.accent }]}>
-                {bl.earnedCredits}/{bl.targetCredits} TC
+              <Text style={[styles.blockProgress, { color: progressColor }]}>
+                {progressText}
               </Text>
             </View>
-            {bl.missingSubGroups.length > 0 ? (
+            {bl.missingSubGroups.length > 0 && !bl.isEffectivelyCompleted ? (
               <Text style={[styles.subGroupWarn, { color: theme.makeupText }]}>
                 Cần thêm tối thiểu 1 môn ở: {bl.missingSubGroups.join(', ')}
               </Text>
@@ -665,8 +809,12 @@ export function AuditView({
 
             <View style={styles.courseList}>
               {bl.filteredCourses.map((c) => {
-                const badge = getStatusBadge(c.status, theme);
-                const pinned = pinnedSet.has(normalizeCourseCode(c.row.code));
+                const badge = getStatusBadge(c, theme);
+                const normCode = normalizeCourseCode(c.row.code);
+                const pinned = pinnedSet.has(normCode);
+                const canDismiss =
+                  isAuditCourseSuggestible(c, { showExcessElectivesOfCompletedGroups: true }) &&
+                  !dismissedSet.has(normCode);
                 return (
                   <View
                     key={`${bl.block.id}-${c.row.code}`}
@@ -763,12 +911,7 @@ export function AuditView({
                       >
                         <CheckIcon size={12} color={c.manualOverride ? theme.teal : theme.textMuted} />
                       </Pressable>
-                      {c.status !== 'passed' &&
-                      c.status !== 'waived' &&
-                      c.status !== 'in_progress' &&
-                      c.status !== 'waiting_grade' &&
-                      c.status !== 'blocked_prereq' &&
-                      !dismissedSet.has(normalizeCourseCode(c.row.code)) ? (
+                      {canDismiss ? (
                         <Pressable
                           onPress={() => onDismissCourse(c.row.code)}
                           style={[
@@ -788,8 +931,30 @@ export function AuditView({
                 );
               })}
             </View>
+
+            {bl.canCollapseExcess && bl.hiddenExcessCount > 0 ? (
+              <Pressable
+                onPress={() =>
+                  setExpandedExcessBlockIds((prev) => ({
+                    ...prev,
+                    [bl.block.id]: !prev[bl.block.id],
+                  }))
+                }
+                style={[
+                  styles.excessToggleBtn,
+                  { backgroundColor: theme.wellBg, borderColor: theme.wellBorder },
+                ]}
+              >
+                <Text style={[styles.excessToggleText, { color: theme.textMuted }]}>
+                  {bl.isExcessExpanded
+                    ? 'Thu gọn môn tự chọn dư'
+                    : `Đã ẩn ${bl.hiddenExcessCount} môn tự chọn dư (nhóm đã đủ TC) · Bấm để xem`}
+                </Text>
+              </Pressable>
+            ) : null}
           </GlassSurface>
-        ))
+          );
+        })
       )}
 
       {/* Import Custom Audit Modal */}
@@ -1076,6 +1241,16 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  excessToggleBtn: {
+    borderRadius: 12,
+    borderWidth: 1,
+    borderStyle: 'dashed',
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  excessToggleText: { fontSize: 11, fontWeight: '700' },
   modalScrim: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 18 },
   modalBox: { width: '100%', maxWidth: 460 },
   modalInner: { padding: 18, gap: 12 },

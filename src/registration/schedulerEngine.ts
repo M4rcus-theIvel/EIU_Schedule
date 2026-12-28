@@ -7,6 +7,7 @@ import {
 import type {
   OpenCourseSection,
   ReconciledAudit,
+  ReconciledBlockSummary,
   ReconciledCourse,
   RecommendedSchedule,
   SchedulerPreferences,
@@ -57,7 +58,7 @@ export function deriveCanonicalSemesterKey(
 export function isAuditCourseSuggestible(
   course: ReconciledCourse,
   opts?: {
-    includeCompletedGroupCourses?: boolean;
+    showExcessElectivesOfCompletedGroups?: boolean;
     dismissedSet?: ReadonlySet<string>;
     pinnedSet?: ReadonlySet<string>;
   },
@@ -65,9 +66,11 @@ export function isAuditCourseSuggestible(
   if (
     course.status === 'passed' ||
     course.status === 'waived' ||
-    course.status === 'in_progress' ||
-    course.status === 'waiting_grade'
+    course.status === 'in_progress'
   ) {
+    return false;
+  }
+  if (course.status === 'waiting_grade' && course.isEstimatedPass !== false) {
     return false;
   }
   const code = normalizeCourseCode(course.row.code);
@@ -77,11 +80,29 @@ export function isAuditCourseSuggestible(
   if (course.blockedReasons.length > 0) {
     return false;
   }
-  const inCompletedGroup = course.isBlockCompleted || course.status === 'elective_completed_excess';
-  if (inCompletedGroup && !opts?.includeCompletedGroupCourses && !opts?.pinnedSet?.has(code)) {
+  const inCompletedOrRedundant =
+    course.isEffectivelyBlockCompleted ||
+    course.isBlockCompleted ||
+    course.status === 'elective_completed_excess' ||
+    course.isRedundantElectiveSubGroup;
+  if (
+    inCompletedOrRedundant &&
+    !opts?.showExcessElectivesOfCompletedGroups &&
+    !opts?.pinnedSet?.has(code)
+  ) {
     return false;
   }
   return true;
+}
+
+function minSubGroupCredits(bl: ReconciledBlockSummary, groupName: string): number {
+  let min = Number.POSITIVE_INFINITY;
+  for (const c of bl.courses) {
+    if (c.row.subGroup === groupName && c.row.credits > 0 && c.row.credits < min) {
+      min = c.row.credits;
+    }
+  }
+  return Number.isFinite(min) ? min : 4;
 }
 
 export function sectionHitsAnyBusySlot(
@@ -120,7 +141,7 @@ export function findSectionsFittingTimeFilter(params: {
   existingSections?: OpenCourseSection[];
   audit?: ReconciledAudit | null;
   onlyAuditRemaining?: boolean;
-  includeCompletedGroupCourses?: boolean;
+  showExcessElectivesOfCompletedGroups?: boolean;
   dismissedCourseCodes?: string[];
   onlyAvailableSeats?: boolean;
   lecturerQuery?: string;
@@ -132,7 +153,7 @@ export function findSectionsFittingTimeFilter(params: {
     existingSections = [],
     audit,
     onlyAuditRemaining = false,
-    includeCompletedGroupCourses = false,
+    showExcessElectivesOfCompletedGroups = false,
     dismissedCourseCodes = [],
     onlyAvailableSeats = false,
     lecturerQuery = '',
@@ -167,7 +188,7 @@ export function findSectionsFittingTimeFilter(params: {
       if (!rec) return false;
       if (
         !isAuditCourseSuggestible(rec, {
-          includeCompletedGroupCourses,
+          showExcessElectivesOfCompletedGroups,
           dismissedSet,
         })
       ) {
@@ -220,12 +241,25 @@ function computeScheduleMetrics(
   for (const sec of chosen) {
     const rec = courseMeta.get(normalizeCourseCode(sec.normalizedCode));
     if (rec) {
-      const inCompletedGroup = rec.isBlockCompleted || rec.status === 'elective_completed_excess';
+      const inCompletedGroup =
+        rec.isEffectivelyBlockCompleted ||
+        rec.isBlockCompleted ||
+        rec.status === 'elective_completed_excess' ||
+        rec.isRedundantElectiveSubGroup;
       if (inCompletedGroup) {
         priorityBonus -= 18;
       } else {
-        if (rec.status === 'failed_retake') priorityBonus += 25;
-        else if (rec.blockKind === 'mandatory') priorityBonus += 12;
+        if (
+          rec.status === 'failed_retake' ||
+          (rec.status === 'waiting_grade' && rec.isEstimatedPass === false)
+        ) {
+          priorityBonus += 25;
+        } else if (rec.blockKind === 'mandatory') {
+          priorityBonus += 12;
+        }
+        if (/ADVANCED|CAPSTONE/i.test(rec.sectionTitle ?? '')) {
+          priorityBonus += 8;
+        }
         if (prefs.prioritizeUnlocks) {
           unlockBonus += rec.row.transitiveUnlockCount * 6;
         }
@@ -344,10 +378,11 @@ export function generateRecommendedSchedules(params: {
     preferences,
     dismissedCourseCodes = [],
     maxResults = 5,
-    maxNodes = 4000,
-    maxTimeMs = 150,
+    maxNodes = 8000,
+    maxTimeMs = 180,
   } = params;
 
+  const showExcess = preferences.showExcessElectivesOfCompletedGroups === true;
   const busySet = new Set(preferences.busySlots.map((c) => slotKey(c.dayOfWeek, c.period)));
   const pinnedSet = new Set(preferences.pinnedCourseCodes.map((c) => normalizeCourseCode(c)).filter(Boolean));
   const excludedSet = new Set(
@@ -358,9 +393,13 @@ export function generateRecommendedSchedules(params: {
   const avoidLects = preferences.avoidedLecturers.map((s) => s.trim().toLowerCase()).filter(Boolean);
 
   const courseMeta = new Map<string, ReconciledCourse>();
+  const blockSummaryById = new Map<string, ReconciledBlockSummary>();
   if (audit) {
     for (const c of audit.allCourses) {
       courseMeta.set(normalizeCourseCode(c.row.code), c);
+    }
+    for (const b of audit.blocks) {
+      blockSummaryById.set(b.block.id, b);
     }
   }
 
@@ -382,7 +421,7 @@ export function generateRecommendedSchedules(params: {
       if (!rec) continue;
       if (
         !isAuditCourseSuggestible(rec, {
-          includeCompletedGroupCourses: preferences.includeCompletedGroupCourses === true,
+          showExcessElectivesOfCompletedGroups: showExcess,
           dismissedSet: excludedSet,
           pinnedSet,
         })
@@ -396,33 +435,105 @@ export function generateRecommendedSchedules(params: {
     rawSectionsByCourse.set(code, list);
   }
 
-  // Build candidate courses ordered: pinned -> uncompleted group -> retake -> mandatory -> unlock count
+  // Build candidate courses ordered:
+  // pinned -> uncompleted group -> retake/estimated fail -> mandatory -> advanced/capstone -> missing required sub-group -> unlock count -> code
   const candidateCodes = [...rawSectionsByCourse.keys()].sort((a, b) => {
     const aPin = pinnedSet.has(a) ? 1 : 0;
     const bPin = pinnedSet.has(b) ? 1 : 0;
     if (aPin !== bPin) return bPin - aPin;
     const ra = courseMeta.get(a);
     const rb = courseMeta.get(b);
-    const aOpenGroup = ra && (ra.isBlockCompleted || ra.status === 'elective_completed_excess') ? 0 : 1;
-    const bOpenGroup = rb && (rb.isBlockCompleted || rb.status === 'elective_completed_excess') ? 0 : 1;
+    const aOpenGroup =
+      ra &&
+      (ra.isEffectivelyBlockCompleted ||
+        ra.isBlockCompleted ||
+        ra.status === 'elective_completed_excess' ||
+        ra.isRedundantElectiveSubGroup)
+        ? 0
+        : 1;
+    const bOpenGroup =
+      rb &&
+      (rb.isEffectivelyBlockCompleted ||
+        rb.isBlockCompleted ||
+        rb.status === 'elective_completed_excess' ||
+        rb.isRedundantElectiveSubGroup)
+        ? 0
+        : 1;
     if (aOpenGroup !== bOpenGroup) return bOpenGroup - aOpenGroup;
-    const aRetake = ra?.status === 'failed_retake' ? 1 : 0;
-    const bRetake = rb?.status === 'failed_retake' ? 1 : 0;
+    const aRetake =
+      ra && (ra.status === 'failed_retake' || (ra.status === 'waiting_grade' && ra.isEstimatedPass === false))
+        ? 1
+        : 0;
+    const bRetake =
+      rb && (rb.status === 'failed_retake' || (rb.status === 'waiting_grade' && rb.isEstimatedPass === false))
+        ? 1
+        : 0;
     if (aRetake !== bRetake) return bRetake - aRetake;
     const aMand = ra?.blockKind === 'mandatory' ? 1 : 0;
     const bMand = rb?.blockKind === 'mandatory' ? 1 : 0;
     if (aMand !== bMand) return bMand - aMand;
+    const aAdv = ra && /ADVANCED|CAPSTONE/i.test(ra.sectionTitle ?? '') ? 1 : 0;
+    const bAdv = rb && /ADVANCED|CAPSTONE/i.test(rb.sectionTitle ?? '') ? 1 : 0;
+    if (aAdv !== bAdv) return bAdv - aAdv;
+    const aMissSub =
+      ra?.row.subGroup &&
+      blockSummaryById.get(ra.blockId)?.projectedMissingSubGroups.includes(ra.row.subGroup)
+        ? 1
+        : 0;
+    const bMissSub =
+      rb?.row.subGroup &&
+      blockSummaryById.get(rb.blockId)?.projectedMissingSubGroups.includes(rb.row.subGroup)
+        ? 1
+        : 0;
+    if (aMissSub !== bMissSub) return bMissSub - aMissSub;
     const uDiff = (rb?.row.transitiveUnlockCount ?? 0) - (ra?.row.transitiveUnlockCount ?? 0);
     if (uDiff !== 0) return uDiff;
     return a.localeCompare(b);
   });
 
-  // Cap optional pool to keep branch-and-bound responsive
+  // Cap optional pool to keep branch-and-bound responsive while covering CIT + remaining GE buckets
   const pinnedList = candidateCodes.filter((c) => pinnedSet.has(c));
-  const optionalList = candidateCodes.filter((c) => !pinnedSet.has(c)).slice(0, 12);
+  const optionalList = candidateCodes.filter((c) => !pinnedSet.has(c)).slice(0, 18);
   const poolCodes = [...pinnedList, ...optionalList];
 
   if (poolCodes.length === 0) return [];
+
+  const canPickCourseIntoBuckets = (
+    chosen: OpenCourseSection[],
+    nextCode: string,
+    nextCredits: number,
+  ): boolean => {
+    if (pinnedSet.has(nextCode) || showExcess || !audit) return true;
+    const rec = courseMeta.get(nextCode);
+    const bl = rec ? blockSummaryById.get(rec.blockId) : undefined;
+    if (!rec || !bl || bl.block.kind !== 'elective_bucket') return true;
+
+    let alreadyPickedCredits = 0;
+    const pickedSubGroups = new Set<string>();
+    for (const s of chosen) {
+      const sRec = courseMeta.get(normalizeCourseCode(s.normalizedCode));
+      if (sRec && sRec.blockId === bl.block.id) {
+        alreadyPickedCredits += s.credits;
+        if (sRec.row.subGroup) pickedSubGroups.add(sRec.row.subGroup);
+      }
+    }
+
+    const creditGap = Math.max(0, bl.targetCredits - bl.projectedCredits);
+    const remainingSubGroups = bl.projectedMissingSubGroups.filter((g) => !pickedSubGroups.has(g));
+    if (remainingSubGroups.length === 0) {
+      return alreadyPickedCredits < creditGap;
+    }
+    const satisfiesMissingSubGroup = Boolean(
+      rec.row.subGroup && remainingSubGroups.includes(rec.row.subGroup),
+    );
+    if (satisfiesMissingSubGroup) return true;
+
+    const reservedForRemaining = remainingSubGroups.reduce(
+      (sum, g) => sum + minSubGroupCredits(bl, g),
+      0,
+    );
+    return alreadyPickedCredits + nextCredits <= creditGap - reservedForRemaining;
+  };
 
   // Equivalence-class deduplication per course (pick best representative per time signature)
   const representativesByCourse = new Map<string, OpenCourseSection[]>();
@@ -522,10 +633,11 @@ export function generateRecommendedSchedules(params: {
       maybeRecord(chosen, credits);
     }
 
-    // Try picking a section for this course if it fits within maxCredits
+    // Try picking a section for this course if it fits within maxCredits and elective bucket caps
     for (const sec of reps) {
       const nextCredits = credits + sec.credits;
       if (nextCredits > maxCredits) continue;
+      if (!canPickCourseIntoBuckets(chosen, code, sec.credits)) continue;
       if (hasConflict(chosen, sec)) continue;
       chosen.push(sec);
       dfs(idx + 1, chosen, nextCredits);

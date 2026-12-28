@@ -25,7 +25,7 @@ interface TimeSlotSearchViewProps {
   openSections: OpenCourseSection[];
   activeDraftSections: OpenCourseSection[];
   watchedIds: Set<string>;
-  includeCompletedGroupCourses?: boolean;
+  showExcessElectivesOfCompletedGroups?: boolean;
   dismissedCourseCodes?: string[];
   onAddSectionToDraft: (section: OpenCourseSection) => void;
   onToggleWatchSection: (section: OpenCourseSection) => void;
@@ -37,7 +37,7 @@ export function TimeSlotSearchView({
   openSections,
   activeDraftSections,
   watchedIds,
-  includeCompletedGroupCourses = false,
+  showExcessElectivesOfCompletedGroups = false,
   dismissedCourseCodes = [],
   onAddSectionToDraft,
   onToggleWatchSection,
@@ -99,7 +99,7 @@ export function TimeSlotSearchView({
         existingSections: fitActiveDraft ? activeDraftSections : [],
         audit,
         onlyAuditRemaining,
-        includeCompletedGroupCourses,
+        showExcessElectivesOfCompletedGroups,
         dismissedCourseCodes,
         onlyAvailableSeats,
         lecturerQuery: query,
@@ -112,7 +112,7 @@ export function TimeSlotSearchView({
       activeDraftSections,
       audit,
       onlyAuditRemaining,
-      includeCompletedGroupCourses,
+      showExcessElectivesOfCompletedGroups,
       dismissedCourseCodes,
       onlyAvailableSeats,
       query,

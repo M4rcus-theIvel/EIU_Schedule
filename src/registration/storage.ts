@@ -25,7 +25,8 @@ export const DEFAULT_SCHEDULER_PREFERENCES: SchedulerPreferences = {
   shiftPreference: 'any',
   onlyAvailableSeats: true,
   prioritizeUnlocks: true,
-  includeCompletedGroupCourses: false,
+  showExcessElectivesOfCompletedGroups: false,
+  estimateWaitingGradeAsPass: true,
   preferredLecturers: [],
   avoidedLecturers: [],
   busySlots: [],
@@ -41,6 +42,7 @@ export function createDefaultRegistrationState(studentId: string): RegistrationU
     activeDraftId: null,
     watchlist: [],
     dismissedCoursesBySemester: {},
+    waitingGradePassOverrides: {},
   };
 }
 
@@ -51,6 +53,18 @@ function normalizeDismissedMap(raw: unknown): Record<string, string[]> {
     if (!key || !Array.isArray(val)) continue;
     const codes = [...new Set(val.map((c) => normalizeCourseCode(typeof c === 'string' ? c : '')).filter(Boolean))];
     if (codes.length > 0) out[key] = codes;
+  }
+  return out;
+}
+
+function normalizeWaitingPassOverrides(raw: unknown): Record<string, boolean> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, boolean> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const code = normalizeCourseCode(key);
+    if (code && typeof val === 'boolean') {
+      out[code] = val;
+    }
   }
   return out;
 }
@@ -79,12 +93,16 @@ export async function loadRegistrationUserState(
       preferences: {
         ...DEFAULT_SCHEDULER_PREFERENCES,
         ...(parsed.preferences ?? {}),
-        includeCompletedGroupCourses: parsed.preferences?.includeCompletedGroupCourses === true,
+        showExcessElectivesOfCompletedGroups:
+          parsed.preferences?.showExcessElectivesOfCompletedGroups === true,
+        estimateWaitingGradeAsPass:
+          parsed.preferences?.estimateWaitingGradeAsPass !== false,
       },
       draftPlans: Array.isArray(parsed.draftPlans) ? parsed.draftPlans : [],
       activeDraftId: typeof parsed.activeDraftId === 'string' ? parsed.activeDraftId : null,
       watchlist: Array.isArray(parsed.watchlist) ? parsed.watchlist : [],
       dismissedCoursesBySemester: normalizeDismissedMap(parsed.dismissedCoursesBySemester),
+      waitingGradePassOverrides: normalizeWaitingPassOverrides(parsed.waitingGradePassOverrides),
     };
   } catch {
     return defaults;

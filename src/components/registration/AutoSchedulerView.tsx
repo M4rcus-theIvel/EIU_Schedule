@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { normalizeCourseCode } from '../../registration/builtInAuditPresets.ts';
 import {
@@ -8,6 +8,8 @@ import {
 import type {
   OpenCourseSection,
   ReconciledAudit,
+  ReconciledBlockSummary,
+  ReconciledCourse,
   RecommendedSchedule,
   SchedulerPreferences,
   ShiftPreference,
@@ -22,8 +24,11 @@ interface AutoSchedulerViewProps {
   audit: ReconciledAudit | null;
   openSections: OpenCourseSection[];
   preferences: SchedulerPreferences;
+  estimateWaitingGradeAsPass: boolean;
   dismissedCourseCodes: string[];
-  onToggleIncludeCompletedGroups: () => void;
+  onToggleShowExcessElectives: () => void;
+  onToggleGlobalEstimateWaitingPass: () => void;
+  onToggleSingleWaitingCoursePass: (courseCode: string) => void;
   onDismissCourse: (courseCode: string) => void;
   onRestoreDismissedCourse: (courseCode: string) => void;
   onRestoreAllDismissedCourses: () => void;
@@ -43,8 +48,11 @@ export function AutoSchedulerView({
   audit,
   openSections,
   preferences,
+  estimateWaitingGradeAsPass,
   dismissedCourseCodes,
-  onToggleIncludeCompletedGroups,
+  onToggleShowExcessElectives,
+  onToggleGlobalEstimateWaitingPass,
+  onToggleSingleWaitingCoursePass,
   onDismissCourse,
   onRestoreDismissedCourse,
   onRestoreAllDismissedCourses,
@@ -57,7 +65,7 @@ export function AutoSchedulerView({
   const [showBusyGrid, setShowBusyGrid] = useState(false);
   const [showDismissedList, setShowDismissedList] = useState(false);
 
-  const includeCompletedGroups = preferences.includeCompletedGroupCourses === true;
+  const showExcess = preferences.showExcessElectivesOfCompletedGroups === true;
 
   const pinnedSet = useMemo(
     () => new Set(preferences.pinnedCourseCodes.map((c) => normalizeCourseCode(c))),
@@ -68,6 +76,24 @@ export function AutoSchedulerView({
     [dismissedCourseCodes],
   );
 
+  const waitingGradeCourses = useMemo(() => {
+    if (!audit) return [];
+    const seen = new Set<string>();
+    return audit.allCourses.filter((c) => {
+      if (c.status !== 'waiting_grade') return false;
+      const code = normalizeCourseCode(c.row.code);
+      if (seen.has(code)) return false;
+      seen.add(code);
+      return true;
+    });
+  }, [audit]);
+
+  const blockById = useMemo(() => {
+    const map = new Map<string, ReconciledBlockSummary>();
+    for (const b of audit?.blocks ?? []) map.set(b.block.id, b);
+    return map;
+  }, [audit]);
+
   const candidateAuditCourses = useMemo(() => {
     if (!audit) return [];
     const seen = new Set<string>();
@@ -77,7 +103,7 @@ export function AutoSchedulerView({
       if (seen.has(code)) return false;
       if (
         !isAuditCourseSuggestible(c, {
-          includeCompletedGroupCourses: includeCompletedGroups,
+          showExcessElectivesOfCompletedGroups: showExcess,
           dismissedSet,
           pinnedSet,
         })
@@ -87,7 +113,66 @@ export function AutoSchedulerView({
       seen.add(code);
       return true;
     });
-  }, [audit, dismissedSet, includeCompletedGroups, pinnedSet]);
+  }, [audit, dismissedSet, pinnedSet, showExcess]);
+
+  const groupedCandidates = useMemo(() => {
+    const mandatory: ReconciledCourse[] = [];
+    const majorElectives: ReconciledCourse[] = [];
+    const geElectiveGroups = new Map<
+      string,
+      { block: ReconciledBlockSummary | undefined; title: string; courses: ReconciledCourse[] }
+    >();
+
+    for (const c of candidateAuditCourses) {
+      if (c.blockKind === 'mandatory') {
+        mandatory.push(c);
+      } else if (/ADVANCED|CAPSTONE/i.test(c.sectionTitle ?? '')) {
+        majorElectives.push(c);
+      } else {
+        const existing = geElectiveGroups.get(c.blockId);
+        if (existing) {
+          existing.courses.push(c);
+        } else {
+          geElectiveGroups.set(c.blockId, {
+            block: blockById.get(c.blockId),
+            title: c.blockTitle,
+            courses: [c],
+          });
+        }
+      }
+    }
+
+    return {
+      mandatory,
+      majorElectives,
+      geElectiveGroups: [...geElectiveGroups.values()],
+    };
+  }, [blockById, candidateAuditCourses]);
+
+  // Recompute live recommendations when Audit (waiting-grade toggles), dismissals, or excess toggle changes
+  useEffect(() => {
+    if (results === null) return;
+    const nextPrefs: SchedulerPreferences = {
+      ...preferences,
+      preferredLecturers: prefLectInput
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      avoidedLecturers: avoidLectInput
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    };
+    const recs = generateRecommendedSchedules({
+      audit,
+      openSections,
+      preferences: nextPrefs,
+      dismissedCourseCodes,
+      maxResults: 5,
+    });
+    setResults(recs);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [audit, dismissedCourseCodes, preferences.showExcessElectivesOfCompletedGroups]);
 
   const toggleBusySlot = (dayOfWeek: number, period: number) => {
     const exists = preferences.busySlots.some(
@@ -218,80 +303,187 @@ export function AutoSchedulerView({
           )}
         </View>
 
-        {/* Synced Audit suggestion controls & candidates */}
+        {/* Synced waiting-grade Pass estimation bar */}
+        {waitingGradeCourses.length > 0 ? (
+          <View style={[styles.estBox, { backgroundColor: theme.wellBg, borderColor: theme.wellBorder }]}>
+            <View style={styles.rowBetweenWrap}>
+              <Text style={[styles.label, { color: theme.textSecondary }]}>
+                Ước lượng Pass môn đợi điểm ({waitingGradeCourses.length}):
+              </Text>
+              <Pressable
+                onPress={onToggleGlobalEstimateWaitingPass}
+                style={[
+                  styles.chip,
+                  {
+                    backgroundColor: estimateWaitingGradeAsPass ? theme.tealSoftBg : theme.wellBg,
+                    borderColor: estimateWaitingGradeAsPass ? theme.teal : theme.wellBorder,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.chipText,
+                    { color: estimateWaitingGradeAsPass ? theme.tealText : theme.textSecondary },
+                  ]}
+                >
+                  {estimateWaitingGradeAsPass ? '✓ Mặc định: Pass' : '○ Mặc định: Chưa Pass'}
+                </Text>
+              </Pressable>
+            </View>
+            <View style={styles.wrapRow}>
+              {waitingGradeCourses.map((c) => {
+                const estPass = c.isEstimatedPass !== false;
+                return (
+                  <Pressable
+                    key={c.row.code}
+                    onPress={() => onToggleSingleWaitingCoursePass(c.row.code)}
+                    style={[
+                      styles.chip,
+                      {
+                        backgroundColor: estPass ? theme.successSoftBg : theme.dangerSoftBg,
+                        borderColor: estPass ? theme.successSoftBorder : theme.dangerSoftBorder,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.chipText,
+                        { color: estPass ? theme.successText : theme.dangerText },
+                      ]}
+                    >
+                      {estPass ? '✓' : '○'} {c.row.code} ({c.row.credits} TC)
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
+
+        {/* Synced Audit suggestion controls & grouped candidates (no truncation) */}
         <View style={styles.group}>
-          <View style={styles.rowBetween}>
+          <View style={styles.rowBetweenWrap}>
             <Text style={[styles.label, { color: theme.textSecondary }]}>
               Môn Audit gợi ý kỳ này ({candidateAuditCourses.length}):
             </Text>
             <Pressable
-              onPress={onToggleIncludeCompletedGroups}
+              onPress={onToggleShowExcessElectives}
               style={[
                 styles.chip,
                 {
-                  backgroundColor: includeCompletedGroups ? theme.tealSoftBg : theme.wellBg,
-                  borderColor: includeCompletedGroups ? theme.teal : theme.wellBorder,
+                  backgroundColor: showExcess ? theme.makeupSoftBg : theme.tealSoftBg,
+                  borderColor: showExcess ? theme.makeupSoftBorder : theme.teal,
                 },
               ]}
             >
               <Text
                 style={[
                   styles.chipText,
-                  { color: includeCompletedGroups ? theme.tealText : theme.textSecondary },
+                  { color: showExcess ? theme.makeupText : theme.tealText },
                 ]}
               >
-                {includeCompletedGroups ? '✓ Nhóm đủ TC' : 'Hiện cả nhóm đã đủ TC'}
+                {showExcess
+                  ? '⚠ Đang hiện môn tự chọn dư (Bấm để ẩn)'
+                  : 'Đang ẩn nhóm đủ TC'}
               </Text>
             </Pressable>
           </View>
 
-          {candidateAuditCourses.length > 0 ? (
-            <View style={styles.wrapRow}>
-              {candidateAuditCourses.slice(0, 18).map((c) => {
-                const code = normalizeCourseCode(c.row.code);
-                const pinned = pinnedSet.has(code);
-                return (
-                  <View
-                    key={code}
-                    style={[
-                      styles.candChip,
-                      {
-                        backgroundColor: pinned ? theme.accentSoftBg : theme.wellBg,
-                        borderColor: pinned ? theme.accent : theme.wellBorder,
-                      },
-                    ]}
+          {(() => {
+            const renderCandidateChip = (c: ReconciledCourse) => {
+              const code = normalizeCourseCode(c.row.code);
+              const pinned = pinnedSet.has(code);
+              return (
+                <View
+                  key={code}
+                  style={[
+                    styles.candChip,
+                    {
+                      backgroundColor: pinned ? theme.accentSoftBg : theme.wellBg,
+                      borderColor: pinned ? theme.accent : theme.wellBorder,
+                    },
+                  ]}
+                >
+                  <Pressable
+                    onPress={() =>
+                      onUpdatePreferences({
+                        ...preferences,
+                        pinnedCourseCodes: pinned
+                          ? preferences.pinnedCourseCodes.filter((p) => p !== code)
+                          : [...preferences.pinnedCourseCodes, code],
+                      })
+                    }
                   >
-                    <Pressable
-                      onPress={() =>
-                        onUpdatePreferences({
-                          ...preferences,
-                          pinnedCourseCodes: pinned
-                            ? preferences.pinnedCourseCodes.filter((p) => p !== code)
-                            : [...preferences.pinnedCourseCodes, code],
-                        })
-                      }
+                    <Text
+                      style={[
+                        styles.candChipText,
+                        { color: pinned ? theme.accentText : theme.textPrimary },
+                      ]}
                     >
-                      <Text
-                        style={[
-                          styles.candChipText,
-                          { color: pinned ? theme.accentText : theme.textPrimary },
-                        ]}
-                      >
-                        {code} ({c.row.credits} TC)
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      hitSlop={6}
-                      onPress={() => handleDismissAndResolve(code)}
-                      accessibilityLabel={`Không gợi ý ${code} trong kỳ này`}
-                    >
-                      <CloseIcon size={11} color={theme.danger} />
-                    </Pressable>
+                      {code} ({c.row.credits} TC)
+                      {c.row.subGroup ? ` · ${c.row.subGroup}` : ''}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    hitSlop={6}
+                    onPress={() => handleDismissAndResolve(code)}
+                    accessibilityLabel={`Không gợi ý ${code} trong kỳ này`}
+                  >
+                    <CloseIcon size={11} color={theme.danger} />
+                  </Pressable>
+                </View>
+              );
+            };
+
+            return (
+              <View style={styles.groupedSectionList}>
+                {groupedCandidates.mandatory.length > 0 ? (
+                  <View style={styles.group}>
+                    <Text style={[styles.subGroupLabel, { color: theme.accentText }]}>
+                      1. Môn Bắt buộc ({groupedCandidates.mandatory.length})
+                    </Text>
+                    <View style={styles.wrapRow}>
+                      {groupedCandidates.mandatory.map(renderCandidateChip)}
+                    </View>
                   </View>
-                );
-              })}
-            </View>
-          ) : null}
+                ) : null}
+
+                {groupedCandidates.majorElectives.length > 0 ? (
+                  <View style={styles.group}>
+                    <Text style={[styles.subGroupLabel, { color: theme.tealText }]}>
+                      2. Tự chọn Chuyên ngành ({groupedCandidates.majorElectives.length})
+                    </Text>
+                    <View style={styles.wrapRow}>
+                      {groupedCandidates.majorElectives.map(renderCandidateChip)}
+                    </View>
+                  </View>
+                ) : null}
+
+                {groupedCandidates.geElectiveGroups.length > 0 ? (
+                  <View style={styles.group}>
+                    <Text style={[styles.subGroupLabel, { color: theme.textSecondary }]}>
+                      3. Tự chọn Đại cương còn thiếu TC
+                    </Text>
+                    {groupedCandidates.geElectiveGroups.map((g) => (
+                      <View key={g.title} style={styles.group}>
+                        <Text style={[styles.hint, { color: theme.textMuted }]}>
+                          {g.title}{' '}
+                          {g.block
+                            ? g.block.isEffectivelyCompleted
+                              ? '(nhóm đã đủ TC — tự chọn dư)'
+                              : `(còn thiếu ${g.block.remainingCreditsNeeded} TC — xếp tối đa ${g.block.remainingCreditsNeeded} TC)`
+                            : ''}
+                        </Text>
+                        <View style={styles.wrapRow}>
+                          {g.courses.map(renderCandidateChip)}
+                        </View>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            );
+          })()}
 
           {dismissedCourseCodes.length > 0 ? (
             <View style={styles.group}>
@@ -646,6 +838,16 @@ const styles = StyleSheet.create({
   },
   solveBtnText: { color: '#FFFFFF', fontSize: 13.5, fontWeight: '800' },
   rowBetween: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  rowBetweenWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  estBox: { borderRadius: 14, borderWidth: 1, padding: 10, gap: 7 },
+  groupedSectionList: { gap: 10 },
+  subGroupLabel: { fontSize: 11.5, fontWeight: '800' },
   scoreBadge: { fontSize: 12.5, fontWeight: '800', fontVariant: ['tabular-nums'] },
   tagPill: { borderRadius: 999, borderWidth: 1, paddingHorizontal: 8, paddingVertical: 3 },
   tagText: { fontSize: 10.5, fontWeight: '700' },

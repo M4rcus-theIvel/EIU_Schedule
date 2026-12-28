@@ -107,6 +107,7 @@ export interface ReconciledCourse {
   blockId: string;
   blockTitle: string;
   blockKind: AuditBlockKind;
+  sectionTitle: string;
   status: ReconciledCourseStatus;
   matchedCourseCode?: string;
   grade10: number | null;
@@ -120,6 +121,9 @@ export interface ReconciledCourse {
   availableSeatSectionCount: number;
   isSequenceComplete?: boolean;
   isBlockCompleted: boolean;
+  isEffectivelyBlockCompleted: boolean;
+  isRedundantElectiveSubGroup: boolean;
+  isEstimatedPass?: boolean;
   manualOverride?: CourseManualOverride;
 }
 
@@ -129,9 +133,14 @@ export interface ReconciledBlockSummary {
   earnedCredits: number;
   inProgressCredits: number;
   waitingGradeCredits: number;
+  estimatedWaitingCredits: number;
+  projectedCredits: number;
+  remainingCreditsNeeded: number;
   targetCredits: number;
   isCompleted: boolean;
+  isEffectivelyCompleted: boolean;
   missingSubGroups: string[];
+  projectedMissingSubGroups: string[];
 }
 
 export interface SemesterGpaRecord {
@@ -163,6 +172,7 @@ export interface ReconciledAudit {
   totalEarnedCredits: number;
   totalInProgressCredits: number;
   totalWaitingGradeCredits: number;
+  totalEstimatedWaitingCredits: number;
   totalWaivedCredits: number;
   totalRequiredCredits: number;
   transcript: TranscriptSummary;
@@ -386,7 +396,8 @@ export interface SchedulerPreferences {
   shiftPreference: ShiftPreference;
   onlyAvailableSeats: boolean;
   prioritizeUnlocks: boolean;
-  includeCompletedGroupCourses?: boolean;
+  showExcessElectivesOfCompletedGroups?: boolean;
+  estimateWaitingGradeAsPass?: boolean;
   preferredLecturers: string[];
   avoidedLecturers: string[];
   busySlots: TimeSlotCell[];
@@ -433,4 +444,5 @@ export interface RegistrationUserState {
   activeDraftId: string | null;
   watchlist: WatchedSectionItem[];
   dismissedCoursesBySemester?: Record<string, string[]>;
+  waitingGradePassOverrides?: Record<string, boolean>;
 }

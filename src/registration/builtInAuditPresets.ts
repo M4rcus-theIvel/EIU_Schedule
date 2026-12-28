@@ -54,6 +54,29 @@ export function normalizeCourseCode(raw: string): string {
   return cleaned;
 }
 
+const EQUIVALENT_LOOKUP: Map<string, string[]> = (() => {
+  const map = new Map<string, Set<string>>();
+  for (const group of EQUIVALENT_COURSE_GROUPS) {
+    const normalized = group.map((c) => normalizeCourseCode(c)).filter(Boolean);
+    for (const c of normalized) {
+      if (!map.has(c)) map.set(c, new Set());
+      for (const other of normalized) {
+        if (other !== c) map.get(c)!.add(other);
+      }
+    }
+  }
+  const out = new Map<string, string[]>();
+  for (const [k, set] of map.entries()) out.set(k, [...set]);
+  return out;
+})();
+
+export function getEquivalentCourseCodes(rawCode: string): string[] {
+  const norm = normalizeCourseCode(rawCode);
+  if (!norm) return [];
+  const eq = EQUIVALENT_LOOKUP.get(norm) ?? [];
+  return [norm, ...eq];
+}
+
 export function parsePrerequisiteText(
   raw: string,
   source: 'official' | 'enriched_advisory' = 'official',

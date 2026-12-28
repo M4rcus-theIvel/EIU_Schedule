@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { reconcileAudit } from '../src/registration/auditParser.ts';
+import { getBuiltInAuditProgram } from '../src/registration/builtInAuditPresets.ts';
 import {
   deriveCanonicalSemesterKey,
   findSectionsFittingTimeFilter,
@@ -185,6 +187,7 @@ test('isAuditCourseSuggestible and scheduler hide completed groups and dismissed
     blockId: isBlockCompleted ? 'done-elec' : 'open-mand',
     blockTitle: isBlockCompleted ? 'Done Elective' : 'Open Core',
     blockKind: isBlockCompleted ? 'elective_bucket' : 'mandatory',
+    sectionTitle: isBlockCompleted ? 'GENERAL EDUCATION PROGRAM' : 'ADVANCED PROGRAM',
     status,
     grade10: null,
     grade4: null,
@@ -196,6 +199,8 @@ test('isAuditCourseSuggestible and scheduler hide completed groups and dismissed
     openSectionCount: 1,
     availableSeatSectionCount: 1,
     isBlockCompleted,
+    isEffectivelyBlockCompleted: isBlockCompleted,
+    isRedundantElectiveSubGroup: false,
   });
 
   const excessCourse = makeRec('ART 101', 'elective_completed_excess', true, 9);
@@ -208,7 +213,7 @@ test('isAuditCourseSuggestible and scheduler hide completed groups and dismissed
   assert.equal(isAuditCourseSuggestible(waitingCourse), false);
   assert.equal(isAuditCourseSuggestible(openCore), true);
   assert.equal(
-    isAuditCourseSuggestible(excessCourse, { includeCompletedGroupCourses: true }),
+    isAuditCourseSuggestible(excessCourse, { showExcessElectivesOfCompletedGroups: true }),
     true,
   );
   assert.equal(
@@ -231,6 +236,7 @@ test('isAuditCourseSuggestible and scheduler hide completed groups and dismissed
     totalEarnedCredits: 4,
     totalInProgressCredits: 0,
     totalWaitingGradeCredits: 4,
+    totalEstimatedWaitingCredits: 4,
     totalWaivedCredits: 0,
     totalRequiredCredits: 8,
     transcript: {
@@ -263,7 +269,8 @@ test('isAuditCourseSuggestible and scheduler hide completed groups and dismissed
     shiftPreference: 'any',
     onlyAvailableSeats: true,
     prioritizeUnlocks: true,
-    includeCompletedGroupCourses: false,
+    showExcessElectivesOfCompletedGroups: false,
+    estimateWaitingGradeAsPass: true,
     preferredLecturers: [],
     avoidedLecturers: [],
     busySlots: [],
@@ -277,11 +284,11 @@ test('isAuditCourseSuggestible and scheduler hide completed groups and dismissed
     ['CSE 201'],
   );
 
-  // Toggling includeCompletedGroupCourses includes ART 101, while keeping CSE 201 ranked higher
+  // Toggling showExcessElectivesOfCompletedGroups includes ART 101, while keeping CSE 201 ranked higher
   const includeRecs = generateRecommendedSchedules({
     audit,
     openSections: open,
-    preferences: { ...basePrefs, minCredits: 4, maxCredits: 4, includeCompletedGroupCourses: true },
+    preferences: { ...basePrefs, minCredits: 4, maxCredits: 4, showExcessElectivesOfCompletedGroups: true },
   });
   assert.equal(includeRecs[0].sections[0].normalizedCode, 'CSE 201');
   assert.ok(includeRecs.some((r) => r.sections.some((s) => s.normalizedCode === 'ART 101')));
@@ -290,8 +297,115 @@ test('isAuditCourseSuggestible and scheduler hide completed groups and dismissed
   const dismissedRecs = generateRecommendedSchedules({
     audit,
     openSections: open,
-    preferences: { ...basePrefs, includeCompletedGroupCourses: false },
+    preferences: { ...basePrefs, showExcessElectivesOfCompletedGroups: false },
     dismissedCourseCodes: ['CSE 201'],
   });
   assert.equal(dismissedRecs.length, 0);
+});
+
+test('generateRecommendedSchedules caps Nhom 5 to 1 course and reserves Group 1-3 credits in pm-adv-electives', () => {
+  const program = getBuiltInAuditProgram('cit-pm-k2023')!;
+  const open: OpenCourseSection[] = [
+    // Completed-group excess courses that must never show up
+    makeSection('ex-bus', 'BUS 101', '01', 2, 450, 570, 10),
+    makeSection('ex-info', 'INFO 106', '01', 2, 570, 690, 10),
+    makeSection('ex-m123', 'MATH 123', '01', 2, 780, 900, 10),
+    makeSection('ex-mgmt', 'MGMT 291', '01', 2, 900, 1020, 10),
+    // 8 open courses in Nhom 5 (only 4 TC needed!)
+    makeSection('g5-1', 'WRT 122', '01', 3, 450, 570, 10),
+    makeSection('g5-2', 'WRT 187', '01', 3, 570, 690, 10),
+    makeSection('g5-3', 'COMS 101', '01', 3, 780, 900, 10),
+    makeSection('g5-4', 'PHL 255', '01', 3, 900, 1020, 10),
+    makeSection('g5-5', 'LNGS-J101', '01', 4, 450, 570, 10),
+    makeSection('g5-6', 'LNGS-K101', '01', 4, 570, 690, 10),
+    makeSection('g5-7', 'LNGS-C101', '01', 4, 780, 900, 10),
+    makeSection('g5-8', 'MUSI 203', '01', 4, 900, 1020, 10),
+    // CIT Foundation Core (mandatory)
+    makeSection('cit-202', 'CSE 202', '01', 5, 450, 570, 10),
+    makeSection('cit-206', 'CSE 206', '01', 5, 570, 690, 10),
+    makeSection('cit-315', 'CSW 315', '01', 5, 780, 900, 10),
+    // Major electives (Group 1 + Group 4s)
+    makeSection('adv-g1', 'CSW 430', '01', 6, 450, 570, 10),
+    makeSection('adv-g4a', 'CSN 305', '01', 6, 570, 690, 10),
+    makeSection('adv-g4b', 'CSW 331', '01', 6, 780, 900, 10),
+    makeSection('adv-g4c', 'CSW 332', '01', 6, 900, 1020, 10),
+  ];
+
+  const audit = reconcileAudit({
+    program,
+    grades: {
+      ds_diem_hocky: [
+        {
+          hoc_ky: 20254,
+          ten_hoc_ky: 'HK4 2025-2026',
+          ds_diem_mon_hoc: [
+            { ma_mon: 'FIN 239', so_tin_chi: 4, diem_tk: '8.0', diem_tk_so: '3.0', diem_tk_chu: 'B', ket_qua: 1 },
+            { ma_mon: 'ECE 106', so_tin_chi: 4, diem_tk: '8.0', diem_tk_so: '3.0', diem_tk_chu: 'B', ket_qua: 1 },
+            { ma_mon: 'MATH 114', so_tin_chi: 4, diem_tk: '9.0', diem_tk_so: '3.7', diem_tk_chu: 'A-', ket_qua: 1 },
+            { ma_mon: 'CSE 100', so_tin_chi: 4, diem_tk: '8.5', diem_tk_so: '3.3', diem_tk_chu: 'B+', ket_qua: 1 },
+            { ma_mon: 'CSE 103', so_tin_chi: 4, diem_tk: '9.5', diem_tk_so: '4.0', diem_tk_chu: 'A', ket_qua: 1 },
+            { ma_mon: 'CSE 104', so_tin_chi: 4, diem_tk: '9.5', diem_tk_so: '4.0', diem_tk_chu: 'A', ket_qua: 1 },
+            { ma_mon: 'CSE 106', so_tin_chi: 4, diem_tk: '9.0', diem_tk_so: '3.7', diem_tk_chu: 'A-', ket_qua: 1 },
+            { ma_mon: 'CSE 204', so_tin_chi: 4, diem_tk: '8.5', diem_tk_so: '3.3', diem_tk_chu: 'B+', ket_qua: 1 },
+          ],
+        },
+        {
+          hoc_ky: 20261,
+          ten_hoc_ky: 'HK1 2026-2027',
+          ds_diem_mon_hoc: [
+            { ma_mon: 'MATH 104', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+            { ma_mon: 'UNIV 112', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+            { ma_mon: 'CSE 201', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+            { ma_mon: 'CSE 203', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+          ],
+        },
+      ],
+    },
+    currentSessions: [],
+    registeredCourseCodes: [],
+    openSections: open,
+    overrides: {},
+    ieltsScore: 6.0,
+    estimateWaitingGradeAsPass: true,
+    waitingGradePassOverrides: {},
+  });
+
+  const recs = generateRecommendedSchedules({
+    audit,
+    openSections: open,
+    preferences: {
+      pinnedCourseCodes: [],
+      excludedCourseCodes: [],
+      minCredits: 12,
+      maxCredits: 16,
+      preferFreeDays: true,
+      minimizeGaps: true,
+      shiftPreference: 'any',
+      onlyAvailableSeats: true,
+      prioritizeUnlocks: true,
+      showExcessElectivesOfCompletedGroups: false,
+      estimateWaitingGradeAsPass: true,
+      preferredLecturers: [],
+      avoidedLecturers: [],
+      busySlots: [],
+    },
+    maxResults: 5,
+  });
+
+  assert.ok(recs.length >= 1);
+  const blockByCourse = new Map(audit.allCourses.map((c) => [c.row.code, c]));
+  for (const rec of recs) {
+    let g5Count = 0;
+    let advG4Count = 0;
+    for (const s of rec.sections) {
+      assert.equal(['BUS 101', 'INFO 106', 'MATH 123', 'MGMT 291'].includes(s.normalizedCode), false);
+      const meta = blockByCourse.get(s.normalizedCode);
+      if (meta?.blockId === 'pm-ge-5') g5Count += 1;
+      if (meta?.blockId === 'pm-adv-electives' && meta.row.subGroup === 'Group 4') advG4Count += 1;
+    }
+    // Nhom 5 only needs 4 TC -> strictly at most 1 course per schedule
+    assert.ok(g5Count <= 1, `Expected <= 1 Nhom 5 course, got ${g5Count}`);
+    // pm-adv-electives (16 TC) must reserve 12 TC for missing Groups 1, 2, 3 -> at most 1 Group 4 course
+    assert.ok(advG4Count <= 1, `Expected <= 1 Group 4 elective, got ${advG4Count}`);
+  }
 });

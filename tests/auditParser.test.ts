@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as XLSX from 'xlsx';
 import {
+  isWaitingCourseEstimatedPass,
   listAuditWorkbookSheets,
   parseAuditWorkbook,
   reconcileAudit,
   summarizeTranscriptGpa,
 } from '../src/registration/auditParser.ts';
+import { getBuiltInAuditProgram } from '../src/registration/builtInAuditPresets.ts';
+import { isAuditCourseSuggestible } from '../src/registration/schedulerEngine.ts';
 import type { EiuGradesData } from '../src/registration/types.ts';
 
 function getXlsx() {
@@ -253,4 +256,107 @@ test('reconcileAudit distinguishes active in_progress vs past-term waiting_grade
   assert.equal(endedByCode.get('CSE 100')?.status, 'waiting_grade');
   assert.equal(endedAudit.totalInProgressCredits, 0);
   assert.equal(endedAudit.totalWaitingGradeCredits, 4);
+});
+
+test('reconcileAudit models 2431200164 PM estimated-pass overrides and coupled sequence gating', () => {
+  const program = getBuiltInAuditProgram('cit-pm-k2023')!;
+  const grades: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20254,
+        ten_hoc_ky: 'HK4 2025-2026',
+        ds_diem_mon_hoc: [
+          { ma_mon: 'FIN 239', so_tin_chi: 4, diem_tk: '8.0', diem_tk_so: '3.0', diem_tk_chu: 'B', ket_qua: 1 },
+          { ma_mon: 'ECE 106', so_tin_chi: 4, diem_tk: '8.0', diem_tk_so: '3.0', diem_tk_chu: 'B', ket_qua: 1 },
+          { ma_mon: 'MATH 114', so_tin_chi: 4, diem_tk: '9.0', diem_tk_so: '3.7', diem_tk_chu: 'A-', ket_qua: 1 },
+          { ma_mon: 'CSE 100', so_tin_chi: 4, diem_tk: '8.5', diem_tk_so: '3.3', diem_tk_chu: 'B+', ket_qua: 1 },
+          { ma_mon: 'CSE 103', so_tin_chi: 4, diem_tk: '9.5', diem_tk_so: '4.0', diem_tk_chu: 'A', ket_qua: 1 },
+          { ma_mon: 'CSE 104', so_tin_chi: 4, diem_tk: '9.5', diem_tk_so: '4.0', diem_tk_chu: 'A', ket_qua: 1 },
+        ],
+      },
+      {
+        hoc_ky: 20261,
+        ten_hoc_ky: 'HK1 2026-2027',
+        ds_diem_mon_hoc: [
+          { ma_mon: 'MATH 104', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+          { ma_mon: 'UNIV 112', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+          { ma_mon: 'CSE 201', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+        ],
+      },
+    ],
+  };
+
+  // Default: estimateWaitingGradeAsPass = true
+  const estOn = reconcileAudit({
+    program,
+    grades,
+    currentSessions: [],
+    // LNGS-J101 alone is in_progress (without J102/J103) -> must NOT complete Nhom 5!
+    registeredCourseCodes: ['LNGS-J101'],
+    openSections: [],
+    overrides: {},
+    ieltsScore: 6.0,
+    estimateWaitingGradeAsPass: true,
+    waitingGradePassOverrides: {},
+  });
+
+  const blockById = new Map(estOn.blocks.map((b) => [b.block.id, b]));
+  const byCodeOn = new Map(estOn.allCourses.map((c) => [c.row.code, c]));
+
+  // Official earned credits stay truthful (do not inflate with waiting-grade courses)
+  assert.equal(estOn.totalEarnedCredits, 24);
+  assert.equal(estOn.totalWaitingGradeCredits, 12);
+  assert.equal(estOn.totalEstimatedWaitingCredits, 12);
+
+  // Nhom 2 (4/4), Nhom 4 (4/4), Nhom 3b (4 + 4 est = 8/8), Nhom 6 (0 + 4 est = 4/4) all completed
+  assert.equal(blockById.get('pm-ge-2')?.isEffectivelyCompleted, true);
+  assert.equal(blockById.get('pm-ge-digital')?.isEffectivelyCompleted, true);
+  assert.equal(blockById.get('pm-ge-3-elec')?.isEffectivelyCompleted, true);
+  assert.equal(blockById.get('pm-ge-6')?.isEffectivelyCompleted, true);
+  assert.equal(isAuditCourseSuggestible(byCodeOn.get('BUS 101')!), false);
+  assert.equal(isAuditCourseSuggestible(byCodeOn.get('INFO 106')!), false);
+  assert.equal(isAuditCourseSuggestible(byCodeOn.get('MATH 123')!), false);
+  assert.equal(isAuditCourseSuggestible(byCodeOn.get('MGMT 291')!), false);
+
+  // Coupled sequence LNGS-J101 alone must NOT complete Nhom 5
+  assert.equal(blockById.get('pm-ge-5')?.isEffectivelyCompleted, false);
+  assert.equal(blockById.get('pm-ge-5')?.projectedCredits, 0);
+  assert.equal(blockById.get('pm-ge-5')?.remainingCreditsNeeded, 4);
+
+  // CSE 201 waiting estimated Pass provisionally unlocks CSE 202
+  assert.equal(byCodeOn.get('CSE 202')?.blockedReasons.length, 0);
+  assert.deepEqual(byCodeOn.get('CSE 202')?.advisoryWarnings, ['Đợi điểm TQ: CSE 201']);
+
+  // Override MATH 104 = false and CSE 201 = false
+  assert.equal(isWaitingCourseEstimatedPass('MATH 104', true, { 'MATH 104': false }), false);
+  assert.equal(isWaitingCourseEstimatedPass('UNIV 112', true, { 'MATH 104': false }), true);
+
+  const estOff = reconcileAudit({
+    program,
+    grades,
+    currentSessions: [],
+    registeredCourseCodes: [],
+    openSections: [],
+    overrides: {},
+    ieltsScore: 6.0,
+    estimateWaitingGradeAsPass: true,
+    waitingGradePassOverrides: { 'MATH 104': false, 'CSE 201': false },
+  });
+
+  const blockByIdOff = new Map(estOff.blocks.map((b) => [b.block.id, b]));
+  const byCodeOff = new Map(estOff.allCourses.map((c) => [c.row.code, c]));
+
+  // Only Nhom 3b re-opens (4 TC remaining); Nhom 6 stays completed
+  assert.equal(blockByIdOff.get('pm-ge-3-elec')?.isEffectivelyCompleted, false);
+  assert.equal(blockByIdOff.get('pm-ge-3-elec')?.remainingCreditsNeeded, 4);
+  assert.equal(blockByIdOff.get('pm-ge-6')?.isEffectivelyCompleted, true);
+  assert.equal(isAuditCourseSuggestible(byCodeOff.get('PHYS 100')!), true);
+
+  // CSE 201 is now suggestible as retake, and CSE 202 is blocked with clear waiting-grade notice
+  assert.equal(byCodeOff.get('CSE 201')?.isEstimatedPass, false);
+  assert.equal(isAuditCourseSuggestible(byCodeOff.get('CSE 201')!), true);
+  assert.equal(byCodeOff.get('CSE 202')?.status, 'blocked_prereq');
+  assert.deepEqual(byCodeOff.get('CSE 202')?.blockedReasons, [
+    'Thiếu CSE 201 (đợi điểm - đang tắt ước lượng Pass)',
+  ]);
 });
