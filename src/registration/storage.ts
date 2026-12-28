@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { normalizeCourseCode, suggestPresetIdFromStudentId } from './builtInAuditPresets.ts';
+import { sanitizeSchedulerPreferences } from './schedulerEngine.ts';
 import type {
   EiuCtdtData,
   EiuGradesData,
@@ -17,6 +18,7 @@ const MAX_CUSTOM_TEMPLATES = 10;
 
 export const DEFAULT_SCHEDULER_PREFERENCES: SchedulerPreferences = {
   pinnedCourseCodes: [],
+  pinnedSectionIdsByCourse: {},
   excludedCourseCodes: [],
   minCredits: 12,
   maxCredits: 20,
@@ -37,7 +39,7 @@ export function createDefaultRegistrationState(studentId: string): RegistrationU
     selectedPresetId: suggestPresetIdFromStudentId(studentId),
     ieltsScore: 6.0,
     manualOverrides: {},
-    preferences: { ...DEFAULT_SCHEDULER_PREFERENCES },
+    preferences: sanitizeSchedulerPreferences(undefined, DEFAULT_SCHEDULER_PREFERENCES),
     draftPlans: [],
     activeDraftId: null,
     watchlist: [],
@@ -90,14 +92,7 @@ export async function loadRegistrationUserState(
         parsed.manualOverrides && typeof parsed.manualOverrides === 'object'
           ? parsed.manualOverrides
           : {},
-      preferences: {
-        ...DEFAULT_SCHEDULER_PREFERENCES,
-        ...(parsed.preferences ?? {}),
-        showExcessElectivesOfCompletedGroups:
-          parsed.preferences?.showExcessElectivesOfCompletedGroups === true,
-        estimateWaitingGradeAsPass:
-          parsed.preferences?.estimateWaitingGradeAsPass !== false,
-      },
+      preferences: sanitizeSchedulerPreferences(parsed.preferences, DEFAULT_SCHEDULER_PREFERENCES),
       draftPlans: Array.isArray(parsed.draftPlans) ? parsed.draftPlans : [],
       activeDraftId: typeof parsed.activeDraftId === 'string' ? parsed.activeDraftId : null,
       watchlist: Array.isArray(parsed.watchlist) ? parsed.watchlist : [],

@@ -388,6 +388,8 @@ export type ShiftPreference = 'any' | 'morning' | 'afternoon' | 'avoid_early';
 
 export interface SchedulerPreferences {
   pinnedCourseCodes: string[];
+  /** Optional locked section token (`${idToHoc}__${group}` or plain `idToHoc`) keyed by normalized mandatory course code */
+  pinnedSectionIdsByCourse?: Record<string, string>;
   excludedCourseCodes: string[];
   minCredits: number;
   maxCredits: number;
@@ -401,6 +403,33 @@ export interface SchedulerPreferences {
   preferredLecturers: string[];
   avoidedLecturers: string[];
   busySlots: TimeSlotCell[];
+}
+
+export type MandatoryDiagnosticKind =
+  | 'no_open_sections'
+  | 'locked_section_missing'
+  | 'all_full_seats'
+  | 'hits_busy_slots'
+  | 'avoided_lecturer'
+  | 'pairwise_time_conflict'
+  | 'multi_way_conflict'
+  | 'below_min_credits'
+  | 'search_budget_exceeded';
+
+export interface MandatoryDiagnostic {
+  kind: MandatoryDiagnosticKind;
+  courseCodes: string[];
+  lockedSectionCourseCode?: string;
+  message: string;
+}
+
+export interface SchedulerSolveReport {
+  recommendations: RecommendedSchedule[];
+  effectiveMinCredits: number;
+  effectiveMaxCredits: number;
+  autoRaisedMaxCreditsFrom: number | null;
+  mandatoryCredits: number;
+  diagnostics: MandatoryDiagnostic[];
 }
 
 export interface RecommendedSchedule {

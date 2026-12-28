@@ -186,15 +186,15 @@
     "semantic_hash": ""
   },
   "src/components/registration/AuditView.tsx": {
-    "mtime": 1798473646.5332954,
-    "seen": 1798473710.6456664,
-    "ast_hash": "75dbf9b619dc75e3baca0c6331bfa989",
+    "mtime": 1798475676.054098,
+    "seen": 1798475797.600092,
+    "ast_hash": "d52a57e3ab406f073f672fd7ee6bb852",
     "semantic_hash": ""
   },
   "src/components/registration/AutoSchedulerView.tsx": {
-    "mtime": 1798473646.6748137,
-    "seen": 1798473710.645668,
-    "ast_hash": "5bc6b64639185fc2d32b98e131433598",
+    "mtime": 1798475730.816617,
+    "seen": 1798475797.6000938,
+    "ast_hash": "91ed11e11a9d0c717a0ac19a8531faec",
     "semantic_hash": ""
   },
   "src/components/registration/DraftPlansAndLiveRegView.tsx": {
@@ -210,9 +210,9 @@
     "semantic_hash": ""
   },
   "src/components/registration/RegistrationHubView.tsx": {
-    "mtime": 1798473646.424904,
-    "seen": 1798473710.6456726,
-    "ast_hash": "50606832d00c16f213e4639e0c29aef7",
+    "mtime": 1798475675.880389,
+    "seen": 1798475797.600099,
+    "ast_hash": "d4d1b0e4ae0f129d32f4b36eb025a38a",
     "semantic_hash": ""
   },
   "src/components/registration/TimeSlotSearchView.tsx": {
@@ -294,21 +294,21 @@
     "semantic_hash": ""
   },
   "src/registration/schedulerEngine.ts": {
-    "mtime": 1798473584.6483192,
-    "seen": 1798473710.6456964,
-    "ast_hash": "29b874939c56afc2946332944f1d5e02",
+    "mtime": 1798475603.3397398,
+    "seen": 1798475797.6001258,
+    "ast_hash": "ef36306278e652ec6bad158c71f00c17",
     "semantic_hash": ""
   },
   "src/registration/storage.ts": {
-    "mtime": 1798473529.4592645,
-    "seen": 1798473710.6456978,
-    "ast_hash": "46f889a964b63b07db73608cca0a859c",
+    "mtime": 1798475603.4870365,
+    "seen": 1798475797.6001272,
+    "ast_hash": "52de9d957b8f09f5103c32fcd83a7832",
     "semantic_hash": ""
   },
   "src/registration/types.ts": {
-    "mtime": 1798473529.3179512,
-    "seen": 1798473710.645699,
-    "ast_hash": "03af6a4df61ad0d68bc0fce4f2fa66e8",
+    "mtime": 1798475603.171028,
+    "seen": 1798475797.6001287,
+    "ast_hash": "b7025804d7e812c1f3fa1058731c6305",
     "semantic_hash": ""
   },
   "tests/auditExporter.test.ts": {
@@ -342,9 +342,9 @@
     "semantic_hash": ""
   },
   "tests/schedulerEngine.test.ts": {
-    "mtime": 1798473679.816582,
-    "seen": 1798473710.6457164,
-    "ast_hash": "230b1a85c28a84aeb552e302d6341a04",
+    "mtime": 1798475754.5849173,
+    "seen": 1798475797.6001499,
+    "ast_hash": "f81e7f79ad5b46eb71e89f68e78c6a52",
     "semantic_hash": ""
   },
   "src/components/AnimatedSegmentedBar.tsx": {

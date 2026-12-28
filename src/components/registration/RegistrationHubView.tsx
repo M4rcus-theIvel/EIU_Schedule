@@ -31,7 +31,15 @@ import {
   getEquivalentCourseCodes,
   normalizeCourseCode,
 } from '../../registration/builtInAuditPresets.ts';
-import { deriveCanonicalSemesterKey } from '../../registration/schedulerEngine.ts';
+import {
+  deriveCanonicalSemesterKey,
+  findAuditCourseForOpenCode,
+  findMatchingPinnedCode,
+  groupOpenSectionsByExactCode,
+  matchesLockedSection,
+  positiveCredits,
+  resolveOpenSectionsForCourse,
+} from '../../registration/schedulerEngine.ts';
 import { formatDateInHoChiMinh } from '../../timetableLogic.ts';
 import {
   createDefaultRegistrationState,
@@ -51,6 +59,7 @@ import type {
   EiuGradesData,
   OpenCourseSection,
   OpenOfferingsSnapshot,
+  ReconciledCourse,
   RecommendedSchedule,
   RegistrationUserState,
   SavedCustomAuditTemplate,
@@ -362,6 +371,43 @@ export function RegistrationHubView({
     [userState.dismissedCoursesBySemester, semesterDismissKey],
   );
 
+  const openByExactCode = useMemo(
+    () => groupOpenSectionsByExactCode(offerings?.sections ?? []),
+    [offerings?.sections],
+  );
+
+  const auditCourseByExactCode = useMemo(() => {
+    const map = new Map<string, ReconciledCourse>();
+    for (const c of reconciledAudit?.allCourses ?? []) {
+      map.set(normalizeCourseCode(c.row.code), c);
+    }
+    return map;
+  }, [reconciledAudit]);
+
+  const computeMandatoryCredits = useCallback(
+    (
+      pinnedCodes: readonly string[],
+      sectionLocks: Record<string, string> | undefined,
+    ): number => {
+      let total = 0;
+      const seen = new Set<string>();
+      for (const raw of pinnedCodes) {
+        const norm = normalizeCourseCode(raw);
+        if (!norm || seen.has(norm)) continue;
+        seen.add(norm);
+        const sections = resolveOpenSectionsForCourse(norm, openByExactCode);
+        const lockToken = sectionLocks?.[norm];
+        const lockedSec = lockToken
+          ? sections.find((s) => matchesLockedSection(s, lockToken))
+          : undefined;
+        const auditRec = findAuditCourseForOpenCode(norm, auditCourseByExactCode);
+        total += positiveCredits(lockedSec?.credits, sections[0]?.credits, auditRec?.row.credits);
+      }
+      return total;
+    },
+    [openByExactCode, auditCourseByExactCode],
+  );
+
   const handleToggleShowExcessElectives = () => {
     persistState((prev) => ({
       ...prev,
@@ -416,12 +462,23 @@ export function RegistrationHubView({
       if (!curr.includes(norm)) {
         map[semesterDismissKey] = [...curr, norm];
       }
+      const matchedPin = findMatchingPinnedCode(norm, prev.preferences.pinnedCourseCodes);
+      const nextLocks = { ...(prev.preferences.pinnedSectionIdsByCourse ?? {}) };
+      if (matchedPin) {
+        delete nextLocks[matchedPin];
+      }
+      delete nextLocks[norm];
       return {
         ...prev,
         dismissedCoursesBySemester: map,
         preferences: {
           ...prev.preferences,
-          pinnedCourseCodes: prev.preferences.pinnedCourseCodes.filter((c) => c !== norm),
+          pinnedCourseCodes: matchedPin
+            ? prev.preferences.pinnedCourseCodes.filter(
+                (c) => normalizeCourseCode(c) !== matchedPin,
+              )
+            : prev.preferences.pinnedCourseCodes,
+          pinnedSectionIdsByCourse: nextLocks,
         },
       };
     });
@@ -463,20 +520,135 @@ export function RegistrationHubView({
     [userState.watchlist],
   );
 
+  const handleAddMandatoryCourse = useCallback(
+    (courseCode: string, lockToken?: string | null) => {
+      const norm = normalizeCourseCode(courseCode);
+      if (!norm) return;
+      persistState((prev) => {
+        const existing = findMatchingPinnedCode(norm, prev.preferences.pinnedCourseCodes);
+        const canonical = existing ?? norm;
+        const nextPinned = existing
+          ? prev.preferences.pinnedCourseCodes
+          : [...prev.preferences.pinnedCourseCodes, norm];
+
+        const nextLocks = { ...(prev.preferences.pinnedSectionIdsByCourse ?? {}) };
+        if (typeof lockToken === 'string' && lockToken.trim()) {
+          nextLocks[canonical] = lockToken.trim();
+        } else if (lockToken === null) {
+          delete nextLocks[canonical];
+        }
+
+        const codesToUnexclude = new Set<string>([canonical, norm]);
+        for (const eq of getEquivalentCourseCodes(canonical)) {
+          if (eq === canonical || eq === norm || !auditCourseByExactCode.has(eq)) {
+            codesToUnexclude.add(eq);
+          }
+        }
+
+        const nextDismissedMap = { ...(prev.dismissedCoursesBySemester ?? {}) };
+        if (nextDismissedMap[semesterDismissKey]) {
+          const filtered = nextDismissedMap[semesterDismissKey].filter(
+            (c) => !codesToUnexclude.has(normalizeCourseCode(c)),
+          );
+          if (filtered.length > 0) nextDismissedMap[semesterDismissKey] = filtered;
+          else delete nextDismissedMap[semesterDismissKey];
+        }
+
+        const nextExcluded = prev.preferences.excludedCourseCodes.filter(
+          (c) => !codesToUnexclude.has(normalizeCourseCode(c)),
+        );
+        const nextMandatoryCredits = computeMandatoryCredits(nextPinned, nextLocks);
+
+        return {
+          ...prev,
+          dismissedCoursesBySemester: nextDismissedMap,
+          preferences: {
+            ...prev.preferences,
+            pinnedCourseCodes: nextPinned,
+            pinnedSectionIdsByCourse: nextLocks,
+            excludedCourseCodes: nextExcluded,
+            maxCredits: Math.max(prev.preferences.maxCredits, nextMandatoryCredits),
+          },
+        };
+      });
+    },
+    [auditCourseByExactCode, computeMandatoryCredits, persistState, semesterDismissKey],
+  );
+
+  const handleRemoveMandatoryCourse = useCallback(
+    (courseCode: string) => {
+      const norm = normalizeCourseCode(courseCode);
+      if (!norm) return;
+      persistState((prev) => {
+        const target = findMatchingPinnedCode(norm, prev.preferences.pinnedCourseCodes) ?? norm;
+        const nextLocks = { ...(prev.preferences.pinnedSectionIdsByCourse ?? {}) };
+        delete nextLocks[target];
+        delete nextLocks[norm];
+        return {
+          ...prev,
+          preferences: {
+            ...prev.preferences,
+            pinnedCourseCodes: prev.preferences.pinnedCourseCodes.filter(
+              (c) => normalizeCourseCode(c) !== target,
+            ),
+            pinnedSectionIdsByCourse: nextLocks,
+          },
+        };
+      });
+    },
+    [persistState],
+  );
+
+  const handleClearAllMandatoryCourses = useCallback(() => {
+    persistState((prev) => ({
+      ...prev,
+      preferences: {
+        ...prev.preferences,
+        pinnedCourseCodes: [],
+        pinnedSectionIdsByCourse: {},
+      },
+    }));
+  }, [persistState]);
+
+  const handleSetMandatorySectionLock = useCallback(
+    (courseCode: string, lockToken: string | null) => {
+      const norm = normalizeCourseCode(courseCode);
+      if (!norm) return;
+      persistState((prev) => {
+        const existing = findMatchingPinnedCode(norm, prev.preferences.pinnedCourseCodes);
+        const canonical = existing ?? norm;
+        const nextPinned = existing
+          ? prev.preferences.pinnedCourseCodes
+          : [...prev.preferences.pinnedCourseCodes, norm];
+        const nextLocks = { ...(prev.preferences.pinnedSectionIdsByCourse ?? {}) };
+        if (lockToken && lockToken.trim()) {
+          nextLocks[canonical] = lockToken.trim();
+        } else {
+          delete nextLocks[canonical];
+        }
+        const nextMandatoryCredits = computeMandatoryCredits(nextPinned, nextLocks);
+        return {
+          ...prev,
+          preferences: {
+            ...prev.preferences,
+            pinnedCourseCodes: nextPinned,
+            pinnedSectionIdsByCourse: nextLocks,
+            maxCredits: Math.max(prev.preferences.maxCredits, nextMandatoryCredits),
+          },
+        };
+      });
+    },
+    [computeMandatoryCredits, persistState],
+  );
+
   const handleTogglePin = (courseCode: string) => {
     const norm = normalizeCourseCode(courseCode);
-    persistState((prev) => {
-      const exists = prev.preferences.pinnedCourseCodes.includes(norm);
-      return {
-        ...prev,
-        preferences: {
-          ...prev.preferences,
-          pinnedCourseCodes: exists
-            ? prev.preferences.pinnedCourseCodes.filter((c) => c !== norm)
-            : [...prev.preferences.pinnedCourseCodes, norm],
-        },
-      };
-    });
+    if (!norm) return;
+    if (findMatchingPinnedCode(norm, userState.preferences.pinnedCourseCodes)) {
+      handleRemoveMandatoryCourse(norm);
+    } else {
+      handleAddMandatoryCourse(norm);
+    }
   };
 
   const handleToggleWaive = (courseCode: string) => {
@@ -681,6 +853,8 @@ export function RegistrationHubView({
             customTemplates={customTemplates}
             ieltsScore={userState.ieltsScore}
             pinnedCodes={userState.preferences.pinnedCourseCodes}
+            pinnedSectionIdsByCourse={userState.preferences.pinnedSectionIdsByCourse ?? {}}
+            openSections={offerings?.sections ?? []}
             overrides={userState.manualOverrides}
             showExcessElectivesOfCompletedGroups={showExcessElectivesOfCompletedGroups}
             estimateWaitingGradeAsPass={estimateWaitingGradeAsPass}
@@ -697,6 +871,7 @@ export function RegistrationHubView({
             onChangeIelts={(score) => persistState((p) => ({ ...p, ieltsScore: score }))}
             onTogglePin={handleTogglePin}
             onToggleWaive={handleToggleWaive}
+            onOpenScheduler={() => handleSelectSubTab('scheduler')}
             onResetPlanningData={handleResetPlanningData}
           />
         ) : null}
@@ -732,6 +907,10 @@ export function RegistrationHubView({
             onUpdatePreferences={(next: SchedulerPreferences) =>
               persistState((p) => ({ ...p, preferences: next }))
             }
+            onAddMandatoryCourse={handleAddMandatoryCourse}
+            onRemoveMandatoryCourse={handleRemoveMandatoryCourse}
+            onClearAllMandatoryCourses={handleClearAllMandatoryCourses}
+            onSetMandatorySectionLock={handleSetMandatorySectionLock}
             onSaveRecommendationAsDraft={handleSaveRecommendationAsDraft}
           />
         ) : null}

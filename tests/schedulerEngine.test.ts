@@ -6,7 +6,10 @@ import {
   deriveCanonicalSemesterKey,
   findSectionsFittingTimeFilter,
   generateRecommendedSchedules,
+  getSectionLockKey,
   isAuditCourseSuggestible,
+  sanitizeSchedulerPreferences,
+  solveRecommendedSchedules,
 } from '../src/registration/schedulerEngine.ts';
 import type {
   OpenCourseSection,
@@ -408,4 +411,381 @@ test('generateRecommendedSchedules caps Nhom 5 to 1 course and reserves Group 1-
     // pm-adv-electives (16 TC) must reserve 12 TC for missing Groups 1, 2, 3 -> at most 1 Group 4 course
     assert.ok(advG4Count <= 1, `Expected <= 1 Group 4 elective, got ${advG4Count}`);
   }
+});
+
+test('sanitizeSchedulerPreferences normalizes, deduplicates equivalents, strips orphan locks, and keeps boolean defaults', () => {
+  const defaults: SchedulerPreferences = {
+    pinnedCourseCodes: [],
+    pinnedSectionIdsByCourse: {},
+    excludedCourseCodes: [],
+    minCredits: 12,
+    maxCredits: 20,
+    preferFreeDays: true,
+    minimizeGaps: true,
+    shiftPreference: 'any',
+    onlyAvailableSeats: true,
+    prioritizeUnlocks: true,
+    showExcessElectivesOfCompletedGroups: false,
+    estimateWaitingGradeAsPass: true,
+    preferredLecturers: [],
+    avoidedLecturers: [],
+    busySlots: [],
+  };
+
+  const sanitized = sanitizeSchedulerPreferences(
+    {
+      pinnedCourseCodes: ['csw430', 'CSE 441', '  cse301  ', 'CSW 430'],
+      pinnedSectionIdsByCourse: {
+        'CSE 441': ' sec-eq-1__01 ',
+        'ORPHAN 999': 'sec-orphan',
+        'cse 301': '   ',
+      },
+      showExcessElectivesOfCompletedGroups: undefined,
+      estimateWaitingGradeAsPass: undefined,
+    },
+    defaults,
+  );
+
+  // Equivalent CSE 441 collapses into CSW 430; lock key remaps onto CSW 430; orphan/blank locks are stripped
+  assert.deepEqual(sanitized.pinnedCourseCodes, ['CSW 430', 'CSE 301']);
+  assert.deepEqual(sanitized.pinnedSectionIdsByCourse, { 'CSW 430': 'sec-eq-1__01' });
+  assert.equal(sanitized.showExcessElectivesOfCompletedGroups, false);
+  assert.equal(sanitized.estimateWaitingGradeAsPass, true);
+
+  // Non-object / array guards
+  const guarded = sanitizeSchedulerPreferences(
+    {
+      pinnedCourseCodes: 'bad' as unknown as string[],
+      pinnedSectionIdsByCourse: ['bad'] as unknown as Record<string, string>,
+      showExcessElectivesOfCompletedGroups: true,
+      estimateWaitingGradeAsPass: false,
+    },
+    defaults,
+  );
+  assert.deepEqual(guarded.pinnedCourseCodes, []);
+  assert.deepEqual(guarded.pinnedSectionIdsByCourse, {});
+  assert.equal(guarded.showExcessElectivesOfCompletedGroups, true);
+  assert.equal(guarded.estimateWaitingGradeAsPass, false);
+});
+
+test('solveRecommendedSchedules resolves equivalent mandatory course, falls back on 0-credit section, and keys backups by normalizedCode', () => {
+  const auditCourse: ReconciledCourse = {
+    row: {
+      code: 'CSW 430',
+      name: 'Cloud Computing',
+      credits: 4,
+      prerequisitesRaw: '',
+      prerequisites: [],
+      minIelts: null,
+      transitiveUnlockCount: 0,
+    },
+    blockId: 'pm-adv-electives',
+    blockTitle: 'Major Electives',
+    blockKind: 'elective_bucket',
+    sectionTitle: 'ADVANCED PROGRAM',
+    status: 'eligible_open',
+    grade10: null,
+    grade4: null,
+    letterGrade: '',
+    semesterCode: '',
+    semesterName: '',
+    blockedReasons: [],
+    advisoryWarnings: [],
+    openSectionCount: 2,
+    availableSeatSectionCount: 2,
+    isBlockCompleted: false,
+    isEffectivelyBlockCompleted: false,
+    isRedundantElectiveSubGroup: false,
+  };
+
+  const audit: ReconciledAudit = {
+    program: {
+      id: 'eq-test',
+      source: 'builtin_preset',
+      title: 'Eq Test',
+      majorCode: 'PM',
+      cohortLabel: 'K2023',
+      totalRequiredCredits: 4,
+      blocks: [],
+    },
+    blocks: [],
+    allCourses: [auditCourse],
+    totalEarnedCredits: 0,
+    totalInProgressCredits: 0,
+    totalWaitingGradeCredits: 0,
+    totalEstimatedWaitingCredits: 0,
+    totalWaivedCredits: 0,
+    totalRequiredCredits: 4,
+    transcript: {
+      cumulativeGpa4: null,
+      cumulativeGpa10: null,
+      gpaSource: 'none',
+      totalEarnedCreditsAao: null,
+      passedCourseCount: 0,
+      inProgressCourseCount: 0,
+      failedRetakeCount: 0,
+      semesters: [],
+    },
+    reconciledAt: '2026-12-28T00:00:00Z',
+  };
+
+  // AAO opens equivalent CSE 441 with 0 credits (missing so_tc coerced to 0)
+  const s1 = makeSection('eq-1', 'CSE 441', '01', 2, 450, 570, 10);
+  const s2 = makeSection('eq-2', 'CSE 441', '02', 3, 450, 570, 8);
+  s1.credits = 0;
+  s2.credits = 0;
+
+  const report = solveRecommendedSchedules({
+    audit,
+    openSections: [s1, s2],
+    preferences: {
+      pinnedCourseCodes: ['CSW 430'],
+      pinnedSectionIdsByCourse: { 'CSW 430': 'eq-1' },
+      excludedCourseCodes: ['CSW 430', 'CSE 441'],
+      minCredits: 2,
+      maxCredits: 2,
+      preferFreeDays: true,
+      minimizeGaps: true,
+      shiftPreference: 'any',
+      onlyAvailableSeats: true,
+      prioritizeUnlocks: true,
+      preferredLecturers: [],
+      avoidedLecturers: [],
+      busySlots: [],
+    },
+    dismissedCourseCodes: ['CSW 430', 'CSE 441'],
+  });
+
+  // Auto-raises ceiling from 2 TC to 4 TC using Audit credit fallback, overrides dismissals, and stores backups under 'CSE 441'
+  assert.equal(report.mandatoryCredits, 4);
+  assert.equal(report.autoRaisedMaxCreditsFrom, 2);
+  assert.equal(report.effectiveMaxCredits, 4);
+  assert.equal(report.diagnostics.length, 0);
+  assert.equal(report.recommendations.length, 1);
+  assert.deepEqual(
+    report.recommendations[0].sections.map((s) => s.idToHoc),
+    ['eq-1'],
+  );
+  assert.deepEqual(
+    report.recommendations[0].backupSectionsByCourse['CSE 441']?.map((s) => s.idToHoc),
+    ['eq-2'],
+  );
+});
+
+test('solveRecommendedSchedules strictly enforces mandatory courses and reports exact diagnostics', () => {
+  const basePrefs: SchedulerPreferences = {
+    pinnedCourseCodes: ['CSE 301'],
+    pinnedSectionIdsByCourse: {},
+    excludedCourseCodes: [],
+    minCredits: 4,
+    maxCredits: 12,
+    preferFreeDays: true,
+    minimizeGaps: true,
+    shiftPreference: 'any',
+    onlyAvailableSeats: true,
+    prioritizeUnlocks: true,
+    preferredLecturers: [],
+    avoidedLecturers: [],
+    busySlots: [],
+  };
+
+  // 1. no_open_sections
+  const noOpen = solveRecommendedSchedules({
+    audit: null,
+    openSections: [makeSection('other-1', 'CSE 302', '01', 2, 450, 570, 10)],
+    preferences: basePrefs,
+  });
+  assert.equal(noOpen.recommendations.length, 0);
+  assert.equal(noOpen.diagnostics[0].kind, 'no_open_sections');
+
+  // 2. all_full_seats
+  const fullSeats = solveRecommendedSchedules({
+    audit: null,
+    openSections: [makeSection('c301-full', 'CSE 301', '01', 2, 450, 570, 0)],
+    preferences: basePrefs,
+  });
+  assert.equal(fullSeats.recommendations.length, 0);
+  assert.equal(fullSeats.diagnostics[0].kind, 'all_full_seats');
+
+  // 3. avoided_lecturer
+  const avoidLect = solveRecommendedSchedules({
+    audit: null,
+    openSections: [makeSection('c301-gv', 'CSE 301', '01', 2, 450, 570, 5, 'Nguyen Van X')],
+    preferences: { ...basePrefs, avoidedLecturers: ['Nguyen Van X'] },
+  });
+  assert.equal(avoidLect.recommendations.length, 0);
+  assert.equal(avoidLect.diagnostics[0].kind, 'avoided_lecturer');
+
+  // 4. hits_busy_slots
+  const busyHit = solveRecommendedSchedules({
+    audit: null,
+    openSections: [makeSection('c301-busy', 'CSE 301', '01', 2, 450, 570, 5)],
+    preferences: { ...basePrefs, busySlots: [{ dayOfWeek: 2, period: 1 }] },
+  });
+  assert.equal(busyHit.recommendations.length, 0);
+  assert.equal(busyHit.diagnostics[0].kind, 'hits_busy_slots');
+
+  // 5. composite fallback lock key differentiates duplicate idToHoc across groups
+  const dupA = makeSection('shared-id', 'CSE 301', '01', 2, 450, 570, null);
+  const dupB = makeSection('shared-id', 'CSE 301', '02', 4, 450, 570, null);
+  const lockedDup = solveRecommendedSchedules({
+    audit: null,
+    openSections: [dupA, dupB],
+    preferences: {
+      ...basePrefs,
+      pinnedSectionIdsByCourse: { 'CSE 301': getSectionLockKey(dupB) },
+    },
+  });
+  assert.equal(lockedDup.recommendations.length, 1);
+  assert.equal(lockedDup.recommendations[0].sections[0].group, '02');
+  assert.deepEqual(
+    lockedDup.recommendations[0].backupSectionsByCourse['CSE 301']?.map((s) => s.group),
+    ['01'],
+  );
+
+  // 6. locked_section_missing
+  const missingLock = solveRecommendedSchedules({
+    audit: null,
+    openSections: [dupA, dupB],
+    preferences: {
+      ...basePrefs,
+      pinnedSectionIdsByCourse: { 'CSE 301': 'shared-id__99' },
+    },
+  });
+  assert.equal(missingLock.recommendations.length, 0);
+  assert.equal(missingLock.diagnostics[0].kind, 'locked_section_missing');
+  assert.equal(missingLock.diagnostics[0].lockedSectionCourseCode, 'CSE 301');
+
+  // 7. pairwise_time_conflict
+  const pairwise = solveRecommendedSchedules({
+    audit: null,
+    openSections: [
+      makeSection('pa-1', 'CSE 301', '01', 2, 450, 570, 5),
+      makeSection('pb-1', 'CSE 302', '01', 2, 480, 600, 5),
+    ],
+    preferences: { ...basePrefs, pinnedCourseCodes: ['CSE 301', 'CSE 302'], minCredits: 8 },
+  });
+  assert.equal(pairwise.recommendations.length, 0);
+  assert.equal(pairwise.diagnostics[0].kind, 'pairwise_time_conflict');
+
+  // 8. multi_way_conflict (no pair conflicts alone, but all 3 cannot coexist on 2 available slots)
+  const slot1 = { day: 2, s: 450, e: 570 };
+  const slot2 = { day: 3, s: 450, e: 570 };
+  const multi = solveRecommendedSchedules({
+    audit: null,
+    openSections: [
+      makeSection('m-a1', 'CSE 301', '01', slot1.day, slot1.s, slot1.e, 5),
+      makeSection('m-a2', 'CSE 301', '02', slot2.day, slot2.s, slot2.e, 5),
+      makeSection('m-b1', 'CSE 302', '01', slot1.day, slot1.s, slot1.e, 5),
+      makeSection('m-b2', 'CSE 302', '02', slot2.day, slot2.s, slot2.e, 5),
+      makeSection('m-c1', 'CSE 303', '01', slot1.day, slot1.s, slot1.e, 5),
+      makeSection('m-c2', 'CSE 303', '02', slot2.day, slot2.s, slot2.e, 5),
+    ],
+    preferences: {
+      ...basePrefs,
+      pinnedCourseCodes: ['CSE 301', 'CSE 302', 'CSE 303'],
+      minCredits: 12,
+    },
+  });
+  assert.equal(multi.recommendations.length, 0);
+  assert.equal(multi.diagnostics[0].kind, 'multi_way_conflict');
+
+  // 9. below_min_credits
+  const belowMin = solveRecommendedSchedules({
+    audit: null,
+    openSections: [makeSection('solo-1', 'CSE 301', '01', 2, 450, 570, 5)],
+    preferences: { ...basePrefs, pinnedCourseCodes: ['CSE 301'], minCredits: 12, maxCredits: 16 },
+  });
+  assert.equal(belowMin.recommendations.length, 0);
+  assert.equal(belowMin.diagnostics[0].kind, 'below_min_credits');
+});
+
+test('mandatory course overrides completed elective bucket, dismissed list, and blocked Audit coreq', () => {
+  const blockedCoreq: ReconciledCourse = {
+    row: {
+      code: 'ART 299',
+      name: 'Studio Lab',
+      credits: 4,
+      prerequisitesRaw: 'ART 101',
+      prerequisites: [{ anyOf: ['ART 101'], kind: 'coreq', source: 'official' }],
+      minIelts: null,
+      transitiveUnlockCount: 0,
+    },
+    blockId: 'done-ge',
+    blockTitle: 'Done GE',
+    blockKind: 'elective_bucket',
+    sectionTitle: 'GENERAL EDUCATION PROGRAM',
+    status: 'blocked_prereq',
+    grade10: null,
+    grade4: null,
+    letterGrade: '',
+    semesterCode: '',
+    semesterName: '',
+    blockedReasons: ['Chưa đạt song hành ART 101'],
+    advisoryWarnings: [],
+    openSectionCount: 1,
+    availableSeatSectionCount: 1,
+    isBlockCompleted: true,
+    isEffectivelyBlockCompleted: true,
+    isRedundantElectiveSubGroup: true,
+  };
+
+  const audit: ReconciledAudit = {
+    program: {
+      id: 'override-test',
+      source: 'builtin_preset',
+      title: 'Override Test',
+      majorCode: 'PM',
+      cohortLabel: 'K2023',
+      totalRequiredCredits: 4,
+      blocks: [],
+    },
+    blocks: [],
+    allCourses: [blockedCoreq],
+    totalEarnedCredits: 0,
+    totalInProgressCredits: 0,
+    totalWaitingGradeCredits: 0,
+    totalEstimatedWaitingCredits: 0,
+    totalWaivedCredits: 0,
+    totalRequiredCredits: 4,
+    transcript: {
+      cumulativeGpa4: null,
+      cumulativeGpa10: null,
+      gpaSource: 'none',
+      totalEarnedCreditsAao: null,
+      passedCourseCount: 0,
+      inProgressCourseCount: 0,
+      failedRetakeCount: 0,
+      semesters: [],
+    },
+    reconciledAt: '2026-12-28T00:00:00Z',
+  };
+
+  const report = solveRecommendedSchedules({
+    audit,
+    openSections: [makeSection('art-299-1', 'ART 299', '01', 2, 450, 570, 5)],
+    preferences: {
+      pinnedCourseCodes: ['ART 299'],
+      excludedCourseCodes: ['ART 299'],
+      minCredits: 4,
+      maxCredits: 4,
+      preferFreeDays: true,
+      minimizeGaps: true,
+      shiftPreference: 'any',
+      onlyAvailableSeats: true,
+      prioritizeUnlocks: true,
+      showExcessElectivesOfCompletedGroups: false,
+      preferredLecturers: [],
+      avoidedLecturers: [],
+      busySlots: [],
+    },
+    dismissedCourseCodes: ['ART 299'],
+  });
+
+  assert.equal(report.diagnostics.length, 0);
+  assert.equal(report.recommendations.length, 1);
+  assert.deepEqual(
+    report.recommendations[0].sections.map((s) => s.normalizedCode),
+    ['ART 299'],
+  );
 });

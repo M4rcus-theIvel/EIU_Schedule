@@ -8,14 +8,14 @@ module.exports = {
   expo: {
     name: 'EIU Thời Khóa Biểu',
     slug: 'eiu-tkb',
-    version: '1.1.2',
+    version: '1.1.3',
     orientation: 'portrait',
     scheme: 'eiu-tkb',
     icon: './assets/icon.png',
     userInterfaceStyle: 'automatic',
     ios: {
       bundleIdentifier: 'vn.edu.eiu.tkb',
-      buildNumber: '6',
+      buildNumber: '7',
       supportsTablet: true,
     },
     web: {
@@ -25,7 +25,7 @@ module.exports = {
     },
     android: {
       package: 'vn.edu.eiu.tkb',
-      versionCode: 6,
+      versionCode: 7,
       adaptiveIcon: {
         foregroundImage: './assets/adaptive-icon.png',
         backgroundColor: '#005A9C',

@@ -14,7 +14,15 @@ import { buildStyledAuditXlsxBytes } from '../../registration/auditExporter.ts';
 import { listAuditWorkbookSheets, parseAuditWorkbook } from '../../registration/auditParser.ts';
 import { BUILT_IN_AUDIT_PRESETS, normalizeCourseCode } from '../../registration/builtInAuditPresets.ts';
 import { exportXlsxBytes } from '../../registration/fileExport.ts';
-import { isAuditCourseSuggestible } from '../../registration/schedulerEngine.ts';
+import {
+  findAuditCourseForOpenCode,
+  findMatchingPinnedCode,
+  groupOpenSectionsByExactCode,
+  isAuditCourseSuggestible,
+  matchesLockedSection,
+  positiveCredits,
+  resolveOpenSectionsForCourse,
+} from '../../registration/schedulerEngine.ts';
 import {
   fetchGoogleSheetAuditNative,
   pickAuditSpreadsheetFile,
@@ -24,6 +32,7 @@ import type {
   AuditProgram,
   AuditWorkbookSheetInfo,
   CourseManualOverrideMap,
+  OpenCourseSection,
   ReconciledAudit,
   ReconciledCourse,
   SavedCustomAuditTemplate,
@@ -51,6 +60,8 @@ interface AuditViewProps {
   customTemplates: SavedCustomAuditTemplate[];
   ieltsScore: number;
   pinnedCodes: string[];
+  pinnedSectionIdsByCourse?: Record<string, string>;
+  openSections?: OpenCourseSection[];
   overrides: CourseManualOverrideMap;
   showExcessElectivesOfCompletedGroups: boolean;
   estimateWaitingGradeAsPass: boolean;
@@ -67,10 +78,11 @@ interface AuditViewProps {
   onChangeIelts: (score: number) => void;
   onTogglePin: (courseCode: string) => void;
   onToggleWaive: (courseCode: string) => void;
+  onOpenScheduler: () => void;
   onResetPlanningData: () => Promise<void>;
 }
 
-function getStatusBadge(course: ReconciledCourse, theme: AppTheme) {
+export function getStatusBadge(course: ReconciledCourse, theme: AppTheme) {
   switch (course.status) {
     case 'passed':
       return { label: 'Đã học', bg: theme.successSoftBg, border: theme.successSoftBorder, text: theme.successText };
@@ -104,6 +116,8 @@ export function AuditView({
   customTemplates,
   ieltsScore,
   pinnedCodes,
+  pinnedSectionIdsByCourse,
+  openSections = [],
   showExcessElectivesOfCompletedGroups,
   estimateWaitingGradeAsPass,
   dismissedCourseCodes,
@@ -119,6 +133,7 @@ export function AuditView({
   onChangeIelts,
   onTogglePin,
   onToggleWaive,
+  onOpenScheduler,
   onResetPlanningData,
 }: AuditViewProps) {
   const [filter, setFilter] = useState<AuditFilter>('open');
@@ -159,6 +174,39 @@ export function AuditView({
     () => new Set(dismissedCourseCodes.map((c) => normalizeCourseCode(c))),
     [dismissedCourseCodes],
   );
+
+  const openByExactCode = useMemo(
+    () => groupOpenSectionsByExactCode(openSections),
+    [openSections],
+  );
+
+  const auditByExactCode = useMemo(() => {
+    const map = new Map<string, ReconciledCourse>();
+    for (const c of audit?.allCourses ?? []) {
+      map.set(normalizeCourseCode(c.row.code), c);
+    }
+    return map;
+  }, [audit]);
+
+  const mandatorySummary = useMemo(() => {
+    const normalized: string[] = [];
+    let totalCredits = 0;
+    for (const raw of pinnedCodes) {
+      const code = normalizeCourseCode(raw);
+      if (!code || findMatchingPinnedCode(code, normalized)) continue;
+      normalized.push(code);
+      const secs = resolveOpenSectionsForCourse(code, openByExactCode);
+      const lockToken = pinnedSectionIdsByCourse?.[code];
+      const lockedSec = lockToken ? secs.find((s) => matchesLockedSection(s, lockToken)) : undefined;
+      const rec = findAuditCourseForOpenCode(code, auditByExactCode);
+      totalCredits += positiveCredits(lockedSec?.credits, secs[0]?.credits, rec?.row.credits);
+    }
+    const preview =
+      normalized.length <= 4
+        ? normalized.join(', ')
+        : `${normalized.slice(0, 4).join(', ')} +${normalized.length - 4}`;
+    return { count: normalized.length, totalCredits, preview };
+  }, [auditByExactCode, openByExactCode, pinnedCodes, pinnedSectionIdsByCourse]);
 
   const handlePickFile = async () => {
     setFeedback(null);
@@ -768,6 +816,34 @@ export function AuditView({
         ) : null}
       </View>
 
+      {/* Mandatory courses jump bar */}
+      {mandatorySummary.count > 0 ? (
+        <GlassSurface
+          theme={theme}
+          variant="card"
+          radius={18}
+          contentStyle={[
+            styles.mandatorySummaryBar,
+            { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder },
+          ]}
+        >
+          <View style={styles.mandatorySummaryInfo}>
+            <Text style={[styles.mandatorySummaryTitle, { color: theme.accentText }]}>
+              Đã chọn {mandatorySummary.count} môn bắt buộc kỳ này ({mandatorySummary.totalCredits} TC)
+            </Text>
+            <Text numberOfLines={1} style={[styles.mandatorySummaryCodes, { color: theme.textSecondary }]}>
+              {mandatorySummary.preview}
+            </Text>
+          </View>
+          <Pressable
+            onPress={onOpenScheduler}
+            style={[styles.mandatoryJumpBtn, { backgroundColor: theme.accentStrong }]}
+          >
+            <Text style={styles.mandatoryJumpBtnText}>Qua Gợi ý TKB →</Text>
+          </Pressable>
+        </GlassSurface>
+      ) : null}
+
       {/* Course Blocks */}
       {filteredBlocks.length === 0 ? (
         <GlassSurface theme={theme} variant="card" radius={20} contentStyle={styles.emptyPad}>
@@ -811,7 +887,16 @@ export function AuditView({
               {bl.filteredCourses.map((c) => {
                 const badge = getStatusBadge(c, theme);
                 const normCode = normalizeCourseCode(c.row.code);
-                const pinned = pinnedSet.has(normCode);
+                const matchedPin = findMatchingPinnedCode(c.row.code, pinnedCodes);
+                const pinned = matchedPin !== null;
+                const lockToken = matchedPin ? pinnedSectionIdsByCourse?.[matchedPin] : undefined;
+                const lockedSec =
+                  matchedPin && lockToken
+                    ? resolveOpenSectionsForCourse(matchedPin, openByExactCode).find((s) =>
+                        matchesLockedSection(s, lockToken),
+                      )
+                    : undefined;
+                const canToggleMandatory = c.openSectionCount > 0 || pinned;
                 const canDismiss =
                   isAuditCourseSuggestible(c, { showExcessElectivesOfCompletedGroups: true }) &&
                   !dismissedSet.has(normCode);
@@ -882,22 +967,45 @@ export function AuditView({
                             .join(' · ')}
                         </Text>
                       ) : null}
+
+                      {canToggleMandatory ? (
+                        <Pressable
+                          onPress={() => onTogglePin(c.row.code)}
+                          style={[
+                            styles.mandatoryToggleBtn,
+                            {
+                              backgroundColor: pinned ? theme.accentSoftBg : 'transparent',
+                              borderColor: pinned ? theme.accent : theme.accentSoftBorder,
+                            },
+                          ]}
+                          accessibilityLabel={
+                            pinned
+                              ? `Bỏ chọn bắt buộc ${c.row.code}`
+                              : `Thêm ${c.row.code} vào môn bắt buộc kỳ này`
+                          }
+                        >
+                          {pinned ? (
+                            <CheckIcon size={12} color={theme.accentText} />
+                          ) : (
+                            <PinIcon size={12} color={theme.accent} />
+                          )}
+                          <Text
+                            style={[
+                              styles.mandatoryToggleBtnText,
+                              { color: pinned ? theme.accentText : theme.accent },
+                            ]}
+                          >
+                            {pinned
+                              ? lockedSec
+                                ? `Đã chọn bắt buộc (Nhóm ${lockedSec.group || '-'})`
+                                : 'Đã chọn bắt buộc'
+                              : '+ Bắt buộc kỳ này'}
+                          </Text>
+                        </Pressable>
+                      ) : null}
                     </View>
 
                     <View style={styles.courseActions}>
-                      <Pressable
-                        onPress={() => onTogglePin(c.row.code)}
-                        style={[
-                          styles.iconActionBtn,
-                          {
-                            backgroundColor: pinned ? theme.accentSoftBg : 'transparent',
-                            borderColor: pinned ? theme.accent : theme.wellBorder,
-                          },
-                        ]}
-                        accessibilityLabel={pinned ? `Bỏ ghim ${c.row.code}` : `Ghim ${c.row.code} để xếp lịch`}
-                      >
-                        <PinIcon size={13} color={pinned ? theme.accent : theme.textMuted} />
-                      </Pressable>
                       <Pressable
                         onPress={() => onToggleWaive(c.row.code)}
                         style={[
@@ -1251,6 +1359,37 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   excessToggleText: { fontSize: 11, fontWeight: '700' },
+  mandatorySummaryBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    borderRadius: 18,
+    borderWidth: 1,
+  },
+  mandatorySummaryInfo: { flex: 1, gap: 2 },
+  mandatorySummaryTitle: { fontSize: 12.5, fontWeight: '800' },
+  mandatorySummaryCodes: { fontSize: 11, fontWeight: '600' },
+  mandatoryJumpBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 999,
+  },
+  mandatoryJumpBtnText: { color: '#FFFFFF', fontSize: 11.5, fontWeight: '800' },
+  mandatoryToggleBtn: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    marginTop: 4,
+  },
+  mandatoryToggleBtnText: { fontSize: 11, fontWeight: '800' },
   modalScrim: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 18 },
   modalBox: { width: '100%', maxWidth: 460 },
   modalInner: { padding: 18, gap: 12 },
