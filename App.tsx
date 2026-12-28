@@ -6,6 +6,7 @@ import {
   Alert,
   Animated,
   AppState,
+  Dimensions,
   KeyboardAvoidingView,
   Modal,
   PanResponder,
@@ -21,6 +22,7 @@ import {
   useColorScheme,
   View,
 } from 'react-native';
+import { AnimatedSegmentedBar } from './src/components/AnimatedSegmentedBar.tsx';
 import { ChangeHistoryModal } from './src/components/ChangeHistoryModal.tsx';
 import { ClassCard } from './src/components/ClassCard.tsx';
 import {
@@ -50,6 +52,7 @@ import {
   isGoogleSignInConfigured,
   loginWithGoogleInteractive,
   loginWithPassword,
+  restoreOrAutoLoginSession,
   saveCustomGoogleWebClientId,
 } from './src/eiuApi.ts';
 import {
@@ -174,7 +177,41 @@ export default function App() {
 
   const translateX = useRef(new Animated.Value(0)).current;
   const contentOpacity = useRef(new Animated.Value(1)).current;
+  const pullUpY = useRef(new Animated.Value(0)).current;
   const activeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const currentDragXRef = useRef(0);
+  const stageWidthRef = useRef(Math.max(280, Dimensions.get('window').width - 32));
+  const gestureAxisRef = useRef<'x' | 'y' | null>(null);
+  const lastTodayJumpTsRef = useRef(0);
+  const pullUpVisibleRef = useRef(false);
+  const pullUpArmedRef = useRef(false);
+  const scrollMetricsRef = useRef({
+    offsetY: 0,
+    contentHeight: 0,
+    viewportHeight: 0,
+    hasContentSize: false,
+    hasLayout: false,
+  });
+
+  const [pullUpVisible, setPullUpVisible] = useState(false);
+  const [pullUpArmed, setPullUpArmed] = useState(false);
+
+  const setPullUpState = useCallback((visible: boolean, armed: boolean) => {
+    if (pullUpVisibleRef.current !== visible) {
+      pullUpVisibleRef.current = visible;
+      setPullUpVisible(visible);
+    }
+    if (pullUpArmedRef.current !== armed) {
+      pullUpArmedRef.current = armed;
+      setPullUpArmed(armed);
+    }
+  }, []);
+
+  const isScrollAtBottom = useCallback(() => {
+    const m = scrollMetricsRef.current;
+    if (!m.hasContentSize || !m.hasLayout || m.viewportHeight <= 0) return false;
+    return m.offsetY >= Math.max(0, m.contentHeight - m.viewportHeight) - 12;
+  }, []);
 
   const stopActiveAnimation = useCallback(() => {
     if (activeAnimRef.current) {
@@ -203,11 +240,21 @@ export default function App() {
       if (outcome.ok && outcome.cache) {
         setCache(outcome.cache);
         setAuthExpiredBanner(false);
-        const latestHistory = await loadChangeHistory(outcome.cache.studentId);
+        const [latestHistory, freshSession] = await Promise.all([
+          loadChangeHistory(outcome.cache.studentId),
+          loadAuthSession(),
+        ]);
         setChangeHistory(latestHistory);
+        if (freshSession && freshSession.studentId === outcome.cache.studentId) {
+          setSession(freshSession);
+        }
         return;
       }
       if (outcome.authExpired) {
+        const currentId = sessionRef.current?.studentId ?? '';
+        if (currentId) {
+          setUsername((prev) => prev || currentId);
+        }
         setAuthExpiredBanner(true);
         setSyncError(outcome.error || 'Phiên đăng nhập đã hết hạn.');
       } else if (outcome.error) {
@@ -225,8 +272,8 @@ export default function App() {
       setCustomGoogleClientId(getCustomGoogleWebClientId());
     }
     (async () => {
-      const [storedSession, storedCache, storedMorning, storedTheme] = await Promise.all([
-        loadAuthSession(),
+      const [restored, storedCache, storedMorning, storedTheme] = await Promise.all([
+        restoreOrAutoLoginSession(),
         loadCachedTimetable(),
         loadMorningTime(),
         loadThemePreference(),
@@ -234,6 +281,7 @@ export default function App() {
       if (!mounted) return;
       setThemePreference(storedTheme);
       setMorningTime(storedMorning);
+      const storedSession = restored.session;
       if (storedSession) {
         setSession(storedSession);
         if (storedCache && storedCache.studentId === storedSession.studentId) {
@@ -247,6 +295,9 @@ export default function App() {
         void registerBackgroundSyncTask();
         void runSync(false);
       } else {
+        if (restored.prefillUsername) {
+          setUsername(restored.prefillUsername);
+        }
         setBooting(false);
       }
     })();
@@ -267,41 +318,47 @@ export default function App() {
     };
   }, [refreshLocalState]);
 
-  const animateShift = useCallback(
-    (deltaUnits: number) => {
-      const deltaDays = viewMode === 'day' ? deltaUnits : deltaUnits * 7;
-      const exitX = deltaUnits > 0 ? -52 : 52;
-      const enterX = deltaUnits > 0 ? 52 : -52;
+  const runDirectionalTransition = useCallback(
+    (direction: 1 | -1, onMidpoint: () => void, releaseVx = 0) => {
+      const w = stageWidthRef.current || 360;
+      const baseDrag = Math.abs(currentDragXRef.current);
+      const exitX =
+        direction > 0
+          ? -Math.max(baseDrag + 40, w * 0.34)
+          : Math.max(baseDrag + 40, w * 0.34);
+      const enterX = -exitX * 0.55;
 
       stopActiveAnimation();
       const exitAnim = Animated.parallel([
         Animated.timing(translateX, {
           toValue: exitX,
-          duration: 110,
+          duration: 105,
           useNativeDriver: true,
         }),
         Animated.timing(contentOpacity, {
-          toValue: 0.28,
-          duration: 110,
+          toValue: 0.32,
+          duration: 105,
           useNativeDriver: true,
         }),
       ]);
       activeAnimRef.current = exitAnim;
       exitAnim.start(({ finished }) => {
         if (!finished) return;
-        setSelectedDate((prev) => addDaysYmd(prev, deltaDays));
+        onMidpoint();
+        currentDragXRef.current = 0;
         translateX.setValue(enterX);
         const enterAnim = Animated.parallel([
           Animated.spring(translateX, {
             toValue: 0,
-            damping: 22,
-            stiffness: 260,
-            mass: 0.8,
+            damping: 26,
+            stiffness: 310,
+            mass: 0.75,
+            velocity: Math.min(2.4, Math.abs(releaseVx)),
             useNativeDriver: true,
           }),
           Animated.timing(contentOpacity, {
             toValue: 1,
-            duration: 160,
+            duration: 165,
             useNativeDriver: true,
           }),
         ]);
@@ -313,22 +370,64 @@ export default function App() {
         });
       });
     },
-    [contentOpacity, stopActiveAnimation, translateX, viewMode],
+    [contentOpacity, stopActiveAnimation, translateX],
   );
+
+  const animateShift = useCallback(
+    (deltaUnits: number, releaseVx = 0) => {
+      const deltaDays = viewMode === 'day' ? deltaUnits : deltaUnits * 7;
+      const dir: 1 | -1 = deltaUnits > 0 ? 1 : -1;
+      runDirectionalTransition(
+        dir,
+        () => setSelectedDate((prev) => addDaysYmd(prev, deltaDays)),
+        releaseVx,
+      );
+    },
+    [runDirectionalTransition, viewMode],
+  );
+
+  const animateToDate = useCallback(
+    (targetYmd: string) => {
+      if (targetYmd === selectedDate) {
+        currentDragXRef.current = 0;
+        translateX.setValue(0);
+        contentOpacity.setValue(1);
+        return;
+      }
+      const dir: 1 | -1 = targetYmd > selectedDate ? 1 : -1;
+      runDirectionalTransition(dir, () => setSelectedDate(targetYmd), 0);
+    },
+    [contentOpacity, runDirectionalTransition, selectedDate, translateX],
+  );
+
+  const triggerJumpToToday = useCallback(() => {
+    const now = Date.now();
+    if (now - lastTodayJumpTsRef.current < 600) return;
+    lastTodayJumpTsRef.current = now;
+    animateToDate(todayYmd);
+  }, [animateToDate, todayYmd]);
 
   const springReset = useCallback(() => {
     stopActiveAnimation();
+    currentDragXRef.current = 0;
     const anim = Animated.parallel([
       Animated.spring(translateX, {
         toValue: 0,
-        damping: 20,
-        stiffness: 260,
-        mass: 0.8,
+        damping: 24,
+        stiffness: 300,
+        mass: 0.78,
         useNativeDriver: true,
       }),
       Animated.timing(contentOpacity, {
         toValue: 1,
         duration: 120,
+        useNativeDriver: true,
+      }),
+      Animated.spring(pullUpY, {
+        toValue: 0,
+        damping: 22,
+        stiffness: 300,
+        mass: 0.78,
         useNativeDriver: true,
       }),
     ]);
@@ -338,36 +437,111 @@ export default function App() {
         activeAnimRef.current = null;
       }
     });
-  }, [contentOpacity, stopActiveAnimation, translateX]);
+    setPullUpState(false, false);
+  }, [contentOpacity, pullUpY, setPullUpState, stopActiveAnimation, translateX]);
 
   const swipeHandlerRef = useRef({
+    viewMode,
+    selectedDate,
+    todayYmd,
     animateShift,
+    triggerJumpToToday,
     springReset,
     stopActiveAnimation,
+    canPullUpToToday: (() => false) as () => boolean,
+    setPullUpState,
   });
-  swipeHandlerRef.current = { animateShift, springReset, stopActiveAnimation };
+  swipeHandlerRef.current = {
+    viewMode,
+    selectedDate,
+    todayYmd,
+    animateShift,
+    triggerJumpToToday,
+    springReset,
+    stopActiveAnimation,
+    canPullUpToToday: () =>
+      viewMode === 'day' && selectedDate !== todayYmd && isScrollAtBottom(),
+    setPullUpState,
+  };
 
   const panResponder = useRef(
     PanResponder.create({
-      onMoveShouldSetPanResponder: (_evt, gs) =>
-        Math.abs(gs.dx) > 24 && Math.abs(gs.dx) > 1.6 * Math.abs(gs.dy),
+      onMoveShouldSetPanResponderCapture: (_evt, gs) => {
+        if (Math.abs(gs.dx) > 16 && Math.abs(gs.dx) > 1.45 * Math.abs(gs.dy)) {
+          gestureAxisRef.current = 'x';
+          return true;
+        }
+        if (
+          Platform.OS !== 'web' &&
+          swipeHandlerRef.current.canPullUpToToday() &&
+          gs.dy < -18 &&
+          Math.abs(gs.dy) > 1.45 * Math.abs(gs.dx)
+        ) {
+          gestureAxisRef.current = 'y';
+          return true;
+        }
+        return false;
+      },
+      onMoveShouldSetPanResponder: (_evt, gs) => {
+        if (Math.abs(gs.dx) > 16 && Math.abs(gs.dx) > 1.45 * Math.abs(gs.dy)) {
+          gestureAxisRef.current = 'x';
+          return true;
+        }
+        if (
+          swipeHandlerRef.current.canPullUpToToday() &&
+          gs.dy < -18 &&
+          Math.abs(gs.dy) > 1.45 * Math.abs(gs.dx)
+        ) {
+          gestureAxisRef.current = 'y';
+          return true;
+        }
+        return false;
+      },
       onPanResponderTerminationRequest: () => false,
       onPanResponderGrant: () => {
         swipeHandlerRef.current.stopActiveAnimation();
       },
       onPanResponderMove: (_evt, gs) => {
-        translateX.setValue(Math.max(-96, Math.min(96, gs.dx * 0.48)));
+        if (gestureAxisRef.current === 'y') {
+          const dy = Math.max(-86, Math.min(0, gs.dy * 0.48));
+          pullUpY.setValue(dy);
+          swipeHandlerRef.current.setPullUpState(true, gs.dy <= -64);
+          return;
+        }
+        const w = stageWidthRef.current || 360;
+        const drag = Math.max(-w * 0.72, Math.min(w * 0.72, gs.dx * 0.82));
+        currentDragXRef.current = drag;
+        translateX.setValue(drag);
+        contentOpacity.setValue(Math.max(0.68, 1 - Math.abs(drag) / (w * 1.6)));
       },
       onPanResponderRelease: (_evt, gs) => {
-        if (gs.dx <= -60 || gs.vx <= -0.45) {
-          swipeHandlerRef.current.animateShift(1);
-        } else if (gs.dx >= 60 || gs.vx >= 0.45) {
-          swipeHandlerRef.current.animateShift(-1);
+        const axis = gestureAxisRef.current;
+        gestureAxisRef.current = null;
+        if (axis === 'y') {
+          const shouldJump = gs.dy <= -64 || (gs.dy <= -30 && gs.vy <= -0.55);
+          Animated.spring(pullUpY, {
+            toValue: 0,
+            damping: 22,
+            stiffness: 300,
+            mass: 0.78,
+            useNativeDriver: true,
+          }).start();
+          swipeHandlerRef.current.setPullUpState(false, false);
+          if (shouldJump) {
+            swipeHandlerRef.current.triggerJumpToToday();
+          }
+          return;
+        }
+        if (gs.dx <= -52 || gs.vx <= -0.42) {
+          swipeHandlerRef.current.animateShift(1, gs.vx);
+        } else if (gs.dx >= 52 || gs.vx >= 0.42) {
+          swipeHandlerRef.current.animateShift(-1, gs.vx);
         } else {
           swipeHandlerRef.current.springReset();
         }
       },
       onPanResponderTerminate: () => {
+        gestureAxisRef.current = null;
         swipeHandlerRef.current.springReset();
       },
     }),
@@ -640,7 +814,7 @@ export default function App() {
                   </Pressable>
                 </View>
 
-                {Platform.OS !== 'web' ? (
+                <View style={styles.checkboxGroup}>
                   <Pressable
                     style={styles.checkboxRow}
                     onPress={() => setRememberPassword((prev) => !prev)}
@@ -658,10 +832,15 @@ export default function App() {
                       {rememberPassword ? <CheckIcon size={12} color="#FFFFFF" /> : null}
                     </View>
                     <Text style={[styles.checkboxLabel, { color: theme.textSecondary }]}>
-                      Ghi nhớ mật khẩu bảo mật để tự gia hạn khi chạy ngầm
+                      Tự động đăng nhập cho những lần mở app sau
                     </Text>
                   </Pressable>
-                ) : null}
+                  {Platform.OS === 'web' ? (
+                    <Text style={[styles.checkboxSubWarn, { color: theme.textMuted }]}>
+                      Lưu trên trình duyệt cá nhân này để tự gia hạn phiên (tắt nếu dùng máy tính chung)
+                    </Text>
+                  ) : null}
+                </View>
 
                 {authError ? (
                   <Text style={[styles.errorText, { color: theme.dangerText }]}>{authError}</Text>
@@ -1063,61 +1242,77 @@ export default function App() {
               studentId={session.studentId}
               studentName={session.studentName}
               currentSessions={sessions}
+              currentSemesterCode={cache?.semesterCode ?? null}
+              onAuthExpired={() => setAuthExpiredBanner(true)}
               onRefreshMainTimetable={async () => {
                 await runSync(false);
               }}
             />
           ) : (
             <>
-              {/* Segmented Liquid Glass Control: Ngày | Tuần */}
-              <GlassSurface
+              {/* Animated Segmented Liquid Glass Control: Ngày | Tuần */}
+              <AnimatedSegmentedBar<ViewMode>
+                options={[
+                  { id: 'day', label: 'Ngày' },
+                  { id: 'week', label: 'Tuần' },
+                ]}
+                value={viewMode}
+                onChange={(mode) => {
+                  stopActiveAnimation();
+                  currentDragXRef.current = 0;
+                  translateX.setValue(0);
+                  contentOpacity.setValue(1);
+                  pullUpY.setValue(0);
+                  setPullUpState(false, false);
+                  setViewMode(mode);
+                }}
                 theme={theme}
-                variant="chrome"
+                variant="seg"
                 radius={22}
-                contentStyle={styles.segmentedInner}
-              >
-                {(['day', 'week'] as const).map((mode) => {
-                  const active = viewMode === mode;
-                  return (
-                    <Pressable
-                      key={mode}
-                      style={styles.segTap}
-                      onPress={() => {
-                        stopActiveAnimation();
-                        translateX.setValue(0);
-                        contentOpacity.setValue(1);
-                        setViewMode(mode);
-                      }}
-                    >
-                      {active ? (
-                    <LinearGradient
-                      colors={theme.activeSegBg}
-                      start={{ x: 0, y: 0 }}
-                      end={{ x: 0, y: 1 }}
-                      style={[styles.segActivePill, { borderColor: theme.activeSegBorder }]}
-                    >
-                      <Text style={[styles.segTextActive, { color: theme.textPrimary }]}>
-                        {mode === 'day' ? 'Ngày' : 'Tuần'}
-                      </Text>
-                    </LinearGradient>
-                  ) : (
-                    <View style={styles.segInactivePill}>
-                      <Text style={[styles.segText, { color: theme.textSecondary }]}>
-                        {mode === 'day' ? 'Ngày' : 'Tuần'}
-                      </Text>
-                    </View>
-                  )}
-                </Pressable>
-              );
-            })}
-          </GlassSurface>
+                itemHeight={36}
+                pad={4}
+                textSize={13.5}
+              />
 
           {/* Horizontal Swipe Area wrapping Ngày / Tuần views */}
-          <View style={styles.flex} {...panResponder.panHandlers}>
+          <View
+            style={styles.flex}
+            onLayout={(e) => {
+              const w = e.nativeEvent.layout.width;
+              if (w > 0) stageWidthRef.current = w;
+            }}
+            {...panResponder.panHandlers}
+          >
             <ScrollView
               style={styles.flex}
               contentContainerStyle={styles.listContent}
               showsVerticalScrollIndicator={false}
+              scrollEventThrottle={16}
+              onLayout={(e) => {
+                scrollMetricsRef.current.viewportHeight = e.nativeEvent.layout.height;
+                scrollMetricsRef.current.hasLayout = true;
+              }}
+              onContentSizeChange={(_w, h) => {
+                scrollMetricsRef.current.contentHeight = h;
+                scrollMetricsRef.current.hasContentSize = true;
+              }}
+              onScroll={(e) => {
+                scrollMetricsRef.current.offsetY = e.nativeEvent.contentOffset.y;
+              }}
+              onScrollEndDrag={(e) => {
+                const m = scrollMetricsRef.current;
+                if (
+                  viewMode === 'day' &&
+                  selectedDate !== todayYmd &&
+                  m.hasContentSize &&
+                  m.hasLayout
+                ) {
+                  const maxScroll = Math.max(0, m.contentHeight - m.viewportHeight);
+                  if (e.nativeEvent.contentOffset.y - maxScroll >= 58) {
+                    triggerJumpToToday();
+                  }
+                }
+              }}
               refreshControl={
                 <RefreshControl
                   refreshing={syncing}
@@ -1131,7 +1326,7 @@ export default function App() {
                 style={[
                   styles.animatedStage,
                   {
-                    transform: [{ translateX }],
+                    transform: [{ translateX }, { translateY: pullUpY }],
                     opacity: contentOpacity,
                   },
                 ]}
@@ -1156,7 +1351,7 @@ export default function App() {
                           <Pressable
                             key={d}
                             style={styles.weekCellTap}
-                            onPress={() => setSelectedDate(d)}
+                            onPress={() => animateToDate(d)}
                           >
                             {active ? (
                               <LinearGradient
@@ -1245,7 +1440,7 @@ export default function App() {
                             Hôm nay · {dayClasses.length} môn học
                           </Text>
                         ) : (
-                          <Pressable onPress={() => setSelectedDate(todayYmd)} hitSlop={6}>
+                          <Pressable onPress={() => animateToDate(todayYmd)} hitSlop={6}>
                             <Text style={[styles.backTodayText, { color: theme.accent }]}>
                               Về hôm nay · {dayClasses.length} môn học
                             </Text>
@@ -1293,7 +1488,7 @@ export default function App() {
                                     opacity: pressed ? 0.78 : 1,
                                   },
                                 ]}
-                                onPress={() => setSelectedDate(nextSession.date)}
+                                onPress={() => animateToDate(nextSession.date)}
                               >
                                 <Text style={[styles.jumpBtnText, { color: theme.accentText }]}>
                                   Xem buổi tiếp theo (
@@ -1318,7 +1513,7 @@ export default function App() {
                     todayYmd={todayYmd}
                     theme={theme}
                     onShiftWeek={animateShift}
-                    onGoCurrentWeek={() => setSelectedDate(todayYmd)}
+                    onGoCurrentWeek={() => animateToDate(todayYmd)}
                     onOpenDay={(dateYmd) => {
                       setSelectedDate(dateYmd);
                       setViewMode('day');
@@ -1328,7 +1523,9 @@ export default function App() {
 
                 <Text style={[styles.swipeHint, { color: theme.textMuted }]}>
                   {viewMode === 'day'
-                    ? 'Vuốt ngang để chuyển ngày · Kéo xuống để đồng bộ'
+                    ? selectedDate !== todayYmd
+                      ? 'Vuốt ngang chuyển ngày · Vuốt lên để về Hôm nay · Kéo xuống đồng bộ'
+                      : 'Vuốt ngang để chuyển ngày · Kéo xuống để đồng bộ'
                     : 'Vuốt ngang để chuyển tuần · Kéo xuống để đồng bộ'}
                 </Text>
               </Animated.View>
@@ -1337,54 +1534,56 @@ export default function App() {
             </>
           )}
 
-          {/* Floating Liquid Glass Bottom Tab Bar */}
+          {/* Floating Pull-Up Indicator Pill above Bottom Dock */}
+          {pullUpVisible && activeTab === 'timetable' && viewMode === 'day' && selectedDate !== todayYmd ? (
+            <View style={styles.pullUpDock} pointerEvents="none">
+              <GlassSurface
+                theme={theme}
+                variant="chrome"
+                radius={999}
+                borderColor={pullUpArmed ? theme.accent : theme.chromeBorder}
+                gradientColors={
+                  pullUpArmed ? [theme.accentSoftBg, theme.accentSoftBg] : undefined
+                }
+                contentStyle={styles.pullUpPill}
+              >
+                <Text
+                  style={[
+                    styles.pullUpText,
+                    { color: pullUpArmed ? theme.accentText : theme.textSecondary },
+                  ]}
+                >
+                  {pullUpArmed ? '↑ Thả để về Hôm nay' : '↑ Vuốt lên để về Hôm nay'}
+                </Text>
+              </GlassSurface>
+            </View>
+          ) : null}
+
+          {/* Floating Liquid Glass Bottom Tab Bar (animated sliding pill) */}
           <View style={styles.bottomTabDock} pointerEvents="box-none">
-            <GlassSurface
+            <AnimatedSegmentedBar<AppMainTab>
+              options={[
+                {
+                  id: 'timetable',
+                  label: 'Lịch học',
+                  renderIcon: (_active, tint) => <CalendarTabIcon size={17} color={tint} />,
+                },
+                {
+                  id: 'registration',
+                  label: 'Đăng ký & Audit',
+                  renderIcon: (_active, tint) => <CompassRegIcon size={17} color={tint} />,
+                },
+              ]}
+              value={activeTab}
+              onChange={setActiveTab}
               theme={theme}
-              variant="chrome"
+              variant="accentSoft"
               radius={999}
+              itemHeight={44}
+              pad={5}
+              textSize={13}
               style={styles.bottomTabShell}
-              contentStyle={styles.bottomTabInner}
-            >
-              {(
-                [
-                  { id: 'timetable' as const, label: 'Lịch học' },
-                  { id: 'registration' as const, label: 'Đăng ký & Audit' },
-                ] as const
-              ).map((tab) => {
-                const active = activeTab === tab.id;
-                const tint = active ? theme.accent : theme.textMuted;
-                return (
-                  <Pressable
-                    key={tab.id}
-                    onPress={() => setActiveTab(tab.id)}
-                    style={[
-                      styles.bottomTabBtn,
-                      active && {
-                        backgroundColor: theme.accentSoftBg,
-                        borderColor: theme.accentSoftBorder,
-                        borderWidth: 1,
-                      },
-                    ]}
-                    accessibilityLabel={tab.label}
-                  >
-                    {tab.id === 'timetable' ? (
-                      <CalendarTabIcon size={17} color={tint} />
-                    ) : (
-                      <CompassRegIcon size={17} color={tint} />
-                    )}
-                    <Text
-                      style={[
-                        styles.bottomTabLabel,
-                        { color: active ? theme.accentText : theme.textSecondary },
-                      ]}
-                    >
-                      {tab.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </GlassSurface>
+            />
           </View>
         </View>
 
@@ -1649,7 +1848,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   eyeText: { fontWeight: '600', fontSize: 13 },
-  checkboxRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 },
+  checkboxGroup: { gap: 4, marginTop: 4 },
+  checkboxRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  checkboxSubWarn: { fontSize: 11, lineHeight: 15, paddingLeft: 30 },
   checkboxBox: {
     width: 20,
     height: 20,
@@ -2067,6 +2268,21 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17.5,
     marginVertical: 2,
+  },
+  pullUpDock: {
+    position: 'absolute',
+    left: 24,
+    right: 24,
+    bottom: 80,
+    alignItems: 'center',
+  },
+  pullUpPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+  },
+  pullUpText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
   bottomTabDock: {
     position: 'absolute',

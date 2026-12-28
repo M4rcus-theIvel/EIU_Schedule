@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import { formatDateInHoChiMinh } from '../timetableLogic.ts';
 import type { ClassSession } from '../types.ts';
 import {
   CIT_LEGACY_ADVISORY_PREREQS,
@@ -605,6 +606,7 @@ export function reconcileAudit(params: {
   overrides: CourseManualOverrideMap;
   ieltsScore: number;
   nowIso?: string;
+  todayYmd?: string;
 }): ReconciledAudit {
   const {
     program,
@@ -616,20 +618,28 @@ export function reconcileAudit(params: {
     ieltsScore,
     nowIso = new Date().toISOString(),
   } = params;
+  const todayYmd = params.todayYmd || formatDateInHoChiMinh(new Date(nowIso));
 
   const gradeByCode = buildGradeLookup(grades);
   const transcript = summarizeTranscriptGpa(grades);
 
-  const inProgressCodes = new Set<string>();
-  for (const s of currentSessions) {
-    if (!s.isCancelled) {
-      const code = normalizeCourseCode(s.subjectCode);
-      if (code) inProgressCodes.add(code);
+  const nonCancelledSessions = currentSessions.filter((s) => !s.isCancelled);
+  const timetableStillActive = nonCancelledSessions.some((s) => !s.date || s.date >= todayYmd);
+
+  const activeCurrentTermCodes = new Set<string>();
+  const pastFinishedSessionCodes = new Set<string>();
+  for (const s of nonCancelledSessions) {
+    const code = normalizeCourseCode(s.subjectCode);
+    if (!code) continue;
+    if (timetableStillActive) {
+      activeCurrentTermCodes.add(code);
+    } else {
+      pastFinishedSessionCodes.add(code);
     }
   }
   for (const c of registeredCourseCodes) {
     const code = normalizeCourseCode(c);
-    if (code) inProgressCodes.add(code);
+    if (code) activeCurrentTermCodes.add(code);
   }
 
   const openStatsByCode = new Map<string, { total: number; available: number }>();
@@ -659,23 +669,34 @@ export function reconcileAudit(params: {
     return undefined;
   };
 
-  const isCodeInProgress = (courseCode: string): boolean => {
-    for (const candidate of getMatchingCodes(courseCode)) {
-      if (inProgressCodes.has(candidate)) return true;
-      const g = gradeByCode.get(candidate);
-      if (g && g.passed === null) return true;
-    }
-    return false;
-  };
-
   const isCodePassedOrWaived = (courseCode: string): boolean => {
     if (findOverride(courseCode)) return true;
     const g = findGrade(courseCode);
     return g?.passed === true;
   };
 
+  const isCodeInProgress = (courseCode: string): boolean => {
+    if (isCodePassedOrWaived(courseCode)) return false;
+    for (const candidate of getMatchingCodes(courseCode)) {
+      if (activeCurrentTermCodes.has(candidate)) return true;
+    }
+    return false;
+  };
+
+  const isCodeWaitingGrade = (courseCode: string): boolean => {
+    if (isCodePassedOrWaived(courseCode) || isCodeInProgress(courseCode)) return false;
+    for (const candidate of getMatchingCodes(courseCode)) {
+      const g = gradeByCode.get(candidate);
+      if (g && g.passed === null) return true;
+      if (pastFinishedSessionCodes.has(candidate) && g === undefined) return true;
+    }
+    return false;
+  };
+
   const isCodeEverStudied = (courseCode: string): boolean => {
-    if (isCodePassedOrWaived(courseCode) || isCodeInProgress(courseCode)) return true;
+    if (isCodePassedOrWaived(courseCode) || isCodeInProgress(courseCode) || isCodeWaitingGrade(courseCode)) {
+      return true;
+    }
     return findGrade(courseCode) !== undefined;
   };
 
@@ -720,12 +741,14 @@ export function reconcileAudit(params: {
   const allCourses: ReconciledCourse[] = [];
   let totalEarnedCredits = 0;
   let totalInProgressCredits = 0;
+  let totalWaitingGradeCredits = 0;
   let totalWaivedCredits = 0;
 
   for (const block of program.blocks) {
     const coursesOut: ReconciledCourse[] = [];
     let blockEarned = 0;
     let blockInProgress = 0;
+    let blockWaitingGrade = 0;
     const satisfiedSubGroups = new Set<string>();
 
     for (const row of block.courses) {
@@ -733,6 +756,7 @@ export function reconcileAudit(params: {
       const grade = findGrade(row.code);
       const openStats = getOpenStats(row.code);
       const inProg = isCodeInProgress(row.code);
+      const waitingGrade = isCodeWaitingGrade(row.code);
       const seqDone = row.coupledSequenceGroup
         ? sequenceCompleted.get(row.coupledSequenceGroup) ?? false
         : true;
@@ -748,10 +772,22 @@ export function reconcileAudit(params: {
         const satisfied = atom.anyOf.some((req) => {
           if (atom.kind === 'prereq') return isCodePassedOrWaived(req);
           if (atom.kind === 'prior_study') return isCodeEverStudied(req);
-          // coreq (SH): passed, waived, in-progress, OR open this term
-          return isCodePassedOrWaived(req) || isCodeInProgress(req) || isCodeOpenThisTerm(req);
+          // coreq (SH): passed, waived, in-progress, waiting grade, OR open this term
+          return (
+            isCodePassedOrWaived(req) ||
+            isCodeInProgress(req) ||
+            isCodeWaitingGrade(req) ||
+            isCodeOpenThisTerm(req)
+          );
         });
         if (!satisfied) {
+          if (atom.kind === 'prereq') {
+            const waitingMatches = atom.anyOf.filter((req) => isCodeWaitingGrade(req));
+            if (waitingMatches.length > 0) {
+              advisoryWarnings.push(`Đợi điểm TQ: ${waitingMatches.join(' / ')}`);
+              continue;
+            }
+          }
           const suffix = atom.kind === 'prior_study' ? ' (học trước)' : atom.kind === 'coreq' ? ' (song hành)' : '';
           const msg = `Thiếu ${atom.anyOf.join(' / ')}${suffix}`;
           if (atom.source === 'enriched_advisory' || row.advisoryPrerequisites) {
@@ -775,6 +811,10 @@ export function reconcileAudit(params: {
       } else if (inProg) {
         status = 'in_progress';
         blockInProgress += row.credits;
+      } else if (waitingGrade) {
+        status = 'waiting_grade';
+        // 0 credits added to earned or current-term in-progress totals
+        blockWaitingGrade += row.credits;
       } else if (grade?.passed === false) {
         status = 'failed_retake';
       } else if (blockedReasons.length > 0) {
@@ -802,6 +842,7 @@ export function reconcileAudit(params: {
         openSectionCount: openStats.total,
         availableSeatSectionCount: openStats.available,
         isSequenceComplete: row.coupledSequenceGroup ? seqDone : undefined,
+        isBlockCompleted: false,
         manualOverride: override,
       });
     }
@@ -813,24 +854,29 @@ export function reconcileAudit(params: {
         : block.courses.reduce((s, r) => s + r.credits, 0);
     const isCompleted = blockEarned >= targetCredits && missingSubGroups.length === 0;
 
-    // Mark remaining un-taken courses in completed elective buckets as `elective_completed_excess`
-    if (block.kind === 'elective_bucket' && isCompleted) {
-      for (const c of coursesOut) {
-        if (c.status === 'eligible_open' || c.status === 'eligible_closed' || c.status === 'blocked_prereq') {
-          c.status = 'elective_completed_excess';
-        }
+    for (const c of coursesOut) {
+      c.isBlockCompleted = isCompleted;
+      // Mark remaining un-taken courses in completed elective buckets as `elective_completed_excess`
+      if (
+        block.kind === 'elective_bucket' &&
+        isCompleted &&
+        (c.status === 'eligible_open' || c.status === 'eligible_closed' || c.status === 'blocked_prereq')
+      ) {
+        c.status = 'elective_completed_excess';
       }
     }
 
     const cappedEarned = block.kind === 'elective_bucket' ? Math.min(blockEarned, targetCredits) : blockEarned;
     totalEarnedCredits += cappedEarned;
     totalInProgressCredits += blockInProgress;
+    totalWaitingGradeCredits += blockWaitingGrade;
 
     blockSummaries.push({
       block,
       courses: coursesOut,
       earnedCredits: blockEarned,
       inProgressCredits: blockInProgress,
+      waitingGradeCredits: blockWaitingGrade,
       targetCredits,
       isCompleted,
       missingSubGroups,
@@ -844,6 +890,7 @@ export function reconcileAudit(params: {
     allCourses,
     totalEarnedCredits,
     totalInProgressCredits,
+    totalWaitingGradeCredits,
     totalWaivedCredits,
     totalRequiredCredits: program.totalRequiredCredits,
     transcript,

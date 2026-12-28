@@ -1,6 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
-import { generateRecommendedSchedules } from '../../registration/schedulerEngine.ts';
+import { normalizeCourseCode } from '../../registration/builtInAuditPresets.ts';
+import {
+  generateRecommendedSchedules,
+  isAuditCourseSuggestible,
+} from '../../registration/schedulerEngine.ts';
 import type {
   OpenCourseSection,
   ReconciledAudit,
@@ -18,6 +22,11 @@ interface AutoSchedulerViewProps {
   audit: ReconciledAudit | null;
   openSections: OpenCourseSection[];
   preferences: SchedulerPreferences;
+  dismissedCourseCodes: string[];
+  onToggleIncludeCompletedGroups: () => void;
+  onDismissCourse: (courseCode: string) => void;
+  onRestoreDismissedCourse: (courseCode: string) => void;
+  onRestoreAllDismissedCourses: () => void;
   onUpdatePreferences: (next: SchedulerPreferences) => void;
   onSaveRecommendationAsDraft: (rec: RecommendedSchedule) => void;
 }
@@ -34,6 +43,11 @@ export function AutoSchedulerView({
   audit,
   openSections,
   preferences,
+  dismissedCourseCodes,
+  onToggleIncludeCompletedGroups,
+  onDismissCourse,
+  onRestoreDismissedCourse,
+  onRestoreAllDismissedCourses,
   onUpdatePreferences,
   onSaveRecommendationAsDraft,
 }: AutoSchedulerViewProps) {
@@ -41,6 +55,39 @@ export function AutoSchedulerView({
   const [prefLectInput, setPrefLectInput] = useState(preferences.preferredLecturers.join(', '));
   const [avoidLectInput, setAvoidLectInput] = useState(preferences.avoidedLecturers.join(', '));
   const [showBusyGrid, setShowBusyGrid] = useState(false);
+  const [showDismissedList, setShowDismissedList] = useState(false);
+
+  const includeCompletedGroups = preferences.includeCompletedGroupCourses === true;
+
+  const pinnedSet = useMemo(
+    () => new Set(preferences.pinnedCourseCodes.map((c) => normalizeCourseCode(c))),
+    [preferences.pinnedCourseCodes],
+  );
+  const dismissedSet = useMemo(
+    () => new Set(dismissedCourseCodes.map((c) => normalizeCourseCode(c))),
+    [dismissedCourseCodes],
+  );
+
+  const candidateAuditCourses = useMemo(() => {
+    if (!audit) return [];
+    const seen = new Set<string>();
+    return audit.allCourses.filter((c) => {
+      if (c.openSectionCount <= 0) return false;
+      const code = normalizeCourseCode(c.row.code);
+      if (seen.has(code)) return false;
+      if (
+        !isAuditCourseSuggestible(c, {
+          includeCompletedGroupCourses: includeCompletedGroups,
+          dismissedSet,
+          pinnedSet,
+        })
+      ) {
+        return false;
+      }
+      seen.add(code);
+      return true;
+    });
+  }, [audit, dismissedSet, includeCompletedGroups, pinnedSet]);
 
   const toggleBusySlot = (dayOfWeek: number, period: number) => {
     const exists = preferences.busySlots.some(
@@ -69,9 +116,41 @@ export function AutoSchedulerView({
       audit,
       openSections,
       preferences: nextPrefs,
+      dismissedCourseCodes,
       maxResults: 5,
     });
     setResults(recs);
+  };
+
+  const handleDismissAndResolve = (courseCode: string) => {
+    const norm = normalizeCourseCode(courseCode);
+    if (!norm) return;
+    onDismissCourse(norm);
+    if (results !== null) {
+      const nextDismissed = dismissedCourseCodes.includes(norm)
+        ? dismissedCourseCodes
+        : [...dismissedCourseCodes, norm];
+      const nextPrefs: SchedulerPreferences = {
+        ...preferences,
+        pinnedCourseCodes: preferences.pinnedCourseCodes.filter((c) => c !== norm),
+        preferredLecturers: prefLectInput
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        avoidedLecturers: avoidLectInput
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      };
+      const recs = generateRecommendedSchedules({
+        audit,
+        openSections,
+        preferences: nextPrefs,
+        dismissedCourseCodes: nextDismissed,
+        maxResults: 5,
+      });
+      setResults(recs);
+    }
   };
 
   const shiftCredits = (field: 'minCredits' | 'maxCredits', delta: number) => {
@@ -137,6 +216,131 @@ export function AutoSchedulerView({
               ))}
             </View>
           )}
+        </View>
+
+        {/* Synced Audit suggestion controls & candidates */}
+        <View style={styles.group}>
+          <View style={styles.rowBetween}>
+            <Text style={[styles.label, { color: theme.textSecondary }]}>
+              Môn Audit gợi ý kỳ này ({candidateAuditCourses.length}):
+            </Text>
+            <Pressable
+              onPress={onToggleIncludeCompletedGroups}
+              style={[
+                styles.chip,
+                {
+                  backgroundColor: includeCompletedGroups ? theme.tealSoftBg : theme.wellBg,
+                  borderColor: includeCompletedGroups ? theme.teal : theme.wellBorder,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.chipText,
+                  { color: includeCompletedGroups ? theme.tealText : theme.textSecondary },
+                ]}
+              >
+                {includeCompletedGroups ? '✓ Nhóm đủ TC' : 'Hiện cả nhóm đã đủ TC'}
+              </Text>
+            </Pressable>
+          </View>
+
+          {candidateAuditCourses.length > 0 ? (
+            <View style={styles.wrapRow}>
+              {candidateAuditCourses.slice(0, 18).map((c) => {
+                const code = normalizeCourseCode(c.row.code);
+                const pinned = pinnedSet.has(code);
+                return (
+                  <View
+                    key={code}
+                    style={[
+                      styles.candChip,
+                      {
+                        backgroundColor: pinned ? theme.accentSoftBg : theme.wellBg,
+                        borderColor: pinned ? theme.accent : theme.wellBorder,
+                      },
+                    ]}
+                  >
+                    <Pressable
+                      onPress={() =>
+                        onUpdatePreferences({
+                          ...preferences,
+                          pinnedCourseCodes: pinned
+                            ? preferences.pinnedCourseCodes.filter((p) => p !== code)
+                            : [...preferences.pinnedCourseCodes, code],
+                        })
+                      }
+                    >
+                      <Text
+                        style={[
+                          styles.candChipText,
+                          { color: pinned ? theme.accentText : theme.textPrimary },
+                        ]}
+                      >
+                        {code} ({c.row.credits} TC)
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      hitSlop={6}
+                      onPress={() => handleDismissAndResolve(code)}
+                      accessibilityLabel={`Không gợi ý ${code} trong kỳ này`}
+                    >
+                      <CloseIcon size={11} color={theme.danger} />
+                    </Pressable>
+                  </View>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {dismissedCourseCodes.length > 0 ? (
+            <View style={styles.group}>
+              <Pressable
+                onPress={() => setShowDismissedList((p) => !p)}
+                style={[
+                  styles.chip,
+                  styles.alignStart,
+                  { backgroundColor: theme.makeupSoftBg, borderColor: theme.makeupSoftBorder },
+                ]}
+              >
+                <Text style={[styles.chipText, { color: theme.makeupText }]}>
+                  Đã ẩn {dismissedCourseCodes.length} môn kỳ này · Khôi phục {showDismissedList ? '▲' : '▼'}
+                </Text>
+              </Pressable>
+              {showDismissedList ? (
+                <View style={styles.wrapRow}>
+                  {dismissedCourseCodes.map((code) => (
+                    <Pressable
+                      key={code}
+                      onPress={() => onRestoreDismissedCourse(code)}
+                      style={[
+                        styles.chip,
+                        { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder },
+                      ]}
+                    >
+                      <Text style={[styles.chipText, { color: theme.accentText }]}>
+                        {code} · Khôi phục
+                      </Text>
+                    </Pressable>
+                  ))}
+                  <Pressable
+                    onPress={() => {
+                      onRestoreAllDismissedCourses();
+                      setShowDismissedList(false);
+                    }}
+                    style={[
+                      styles.chip,
+                      { backgroundColor: theme.successSoftBg, borderColor: theme.successSoftBorder },
+                    ]}
+                  >
+                    <Text style={[styles.chipText, { color: theme.successText }]}>
+                      Khôi phục tất cả
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
         </View>
 
         {/* Credit window */}
@@ -343,10 +547,23 @@ export function AutoSchedulerView({
                 {rec.sections.map((s) => {
                   const bkCount = rec.backupSectionsByCourse[s.normalizedCode]?.length ?? 0;
                   return (
-                    <Text key={s.idToHoc} style={[styles.secLine, { color: theme.textSecondary }]}>
-                      • {s.subjectCode} (Nhóm {s.group || '-'}) — {s.subjectName}
-                      {bkCount > 0 ? ` · ${bkCount} nhóm dự phòng` : ''}
-                    </Text>
+                    <View key={s.idToHoc} style={styles.recCourseRow}>
+                      <Text style={[styles.secLine, styles.flex, { color: theme.textSecondary }]}>
+                        • {s.subjectCode} (Nhóm {s.group || '-'}) — {s.subjectName}
+                        {bkCount > 0 ? ` · ${bkCount} nhóm dự phòng` : ''}
+                      </Text>
+                      <Pressable
+                        onPress={() => handleDismissAndResolve(s.normalizedCode)}
+                        style={[
+                          styles.recDismissBtn,
+                          { backgroundColor: theme.dangerSoftBg, borderColor: theme.dangerSoftBorder },
+                        ]}
+                        hitSlop={6}
+                        accessibilityLabel={`Ẩn môn ${s.subjectCode} kỳ này`}
+                      >
+                        <CloseIcon size={10} color={theme.danger} />
+                      </Pressable>
+                    </View>
                   );
                 })}
               </View>
@@ -389,6 +606,16 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
   },
   pinChipText: { fontSize: 11, fontWeight: '800' },
+  candChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+  },
+  candChipText: { fontSize: 10.5, fontWeight: '700' },
   creditRow: { flexDirection: 'row', gap: 10 },
   creditBox: {
     flex: 1,
@@ -422,7 +649,16 @@ const styles = StyleSheet.create({
   scoreBadge: { fontSize: 12.5, fontWeight: '800', fontVariant: ['tabular-nums'] },
   tagPill: { borderRadius: 999, borderWidth: 1, paddingHorizontal: 8, paddingVertical: 3 },
   tagText: { fontSize: 10.5, fontWeight: '700' },
-  secList: { gap: 3 },
+  secList: { gap: 5 },
+  recCourseRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  recDismissBtn: {
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   secLine: { fontSize: 11.5, fontWeight: '500' },
   saveBtn: {
     paddingVertical: 11,

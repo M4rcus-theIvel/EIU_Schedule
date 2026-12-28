@@ -46,6 +46,8 @@ function statusLabel(status: ReconciledCourseStatus): string {
       return '★ Đã miễn';
     case 'in_progress':
       return '⏳ Đang học';
+    case 'waiting_grade':
+      return '⌛ Đang đợi điểm';
     case 'failed_retake':
       return '✗ Học lại';
     case 'eligible_open':
@@ -62,6 +64,7 @@ function statusLabel(status: ReconciledCourseStatus): string {
 function shortTakenFlag(status: ReconciledCourseStatus): string {
   if (status === 'passed' || status === 'waived') return 'Đã học';
   if (status === 'in_progress') return 'Đang học';
+  if (status === 'waiting_grade') return 'Đang đợi điểm';
   if (status === 'failed_retake') return 'Học lại';
   if (status === 'elective_completed_excess') return 'Tự chọn dư';
   return 'Chưa học';
@@ -161,6 +164,7 @@ function statusStylePair(status: ReconciledCourseStatus): { text: number; num: n
       return { text: 10, num: 11 };
     case 'in_progress':
       return { text: 12, num: 13 };
+    case 'waiting_grade':
     case 'failed_retake':
       return { text: 14, num: 15 };
     case 'elective_completed_excess':
@@ -324,8 +328,8 @@ export function buildStyledAuditXlsxBytes(input: AuditExportInput): Uint8Array {
     { value: 'Tín chỉ đạt', style: 5 },
     { value: `${audit.totalEarnedCredits} / ${audit.totalRequiredCredits} TC`, style: 7 },
     { value: '', style: 7 },
-    { value: 'Đang học / Miễn', style: 5 },
-    { value: `${audit.totalInProgressCredits} / ${audit.totalWaivedCredits} TC`, style: 7 },
+    { value: 'Đang học kỳ này', style: 5 },
+    { value: `${audit.totalInProgressCredits} TC`, style: 7 },
     { value: '', style: 7 },
     { value: 'IELTS', style: 5 },
     { value: ieltsScore > 0 ? ieltsScore : null, style: 6 },
@@ -336,6 +340,23 @@ export function buildStyledAuditXlsxBytes(input: AuditExportInput): Uint8Array {
   s1.addMerge(`B4:C4`);
   s1.addMerge(`E4:F4`);
   s1.addMerge(`J4:K4`);
+
+  s1.addRow([
+    { value: 'Đang đợi điểm', style: 5 },
+    { value: `${audit.totalWaitingGradeCredits} TC`, style: 7 },
+    { value: '', style: 7 },
+    { value: 'Tín chỉ miễn', style: 5 },
+    { value: `${audit.totalWaivedCredits} TC`, style: 7 },
+    { value: '', style: 7 },
+    { value: 'Quy tắc TC', style: 5 },
+    { value: 'Môn đợi điểm không tính vào TC đạt & TC kỳ này', style: 7 },
+    { value: '', style: 7 },
+    { value: '', style: 7 },
+    { value: '', style: 7 },
+  ], 22);
+  s1.addMerge(`B5:C5`);
+  s1.addMerge(`E5:F5`);
+  s1.addMerge(`H5:K5`);
 
   s1.addRow([], 8);
 

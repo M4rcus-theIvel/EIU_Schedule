@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { suggestPresetIdFromStudentId } from './builtInAuditPresets.ts';
+import { normalizeCourseCode, suggestPresetIdFromStudentId } from './builtInAuditPresets.ts';
 import type {
   EiuCtdtData,
   EiuGradesData,
@@ -25,6 +25,7 @@ export const DEFAULT_SCHEDULER_PREFERENCES: SchedulerPreferences = {
   shiftPreference: 'any',
   onlyAvailableSeats: true,
   prioritizeUnlocks: true,
+  includeCompletedGroupCourses: false,
   preferredLecturers: [],
   avoidedLecturers: [],
   busySlots: [],
@@ -39,7 +40,19 @@ export function createDefaultRegistrationState(studentId: string): RegistrationU
     draftPlans: [],
     activeDraftId: null,
     watchlist: [],
+    dismissedCoursesBySemester: {},
   };
+}
+
+function normalizeDismissedMap(raw: unknown): Record<string, string[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!key || !Array.isArray(val)) continue;
+    const codes = [...new Set(val.map((c) => normalizeCourseCode(typeof c === 'string' ? c : '')).filter(Boolean))];
+    if (codes.length > 0) out[key] = codes;
+  }
+  return out;
 }
 
 export async function loadRegistrationUserState(
@@ -66,10 +79,12 @@ export async function loadRegistrationUserState(
       preferences: {
         ...DEFAULT_SCHEDULER_PREFERENCES,
         ...(parsed.preferences ?? {}),
+        includeCompletedGroupCourses: parsed.preferences?.includeCompletedGroupCourses === true,
       },
       draftPlans: Array.isArray(parsed.draftPlans) ? parsed.draftPlans : [],
       activeDraftId: typeof parsed.activeDraftId === 'string' ? parsed.activeDraftId : null,
       watchlist: Array.isArray(parsed.watchlist) ? parsed.watchlist : [],
+      dismissedCoursesBySemester: normalizeDismissedMap(parsed.dismissedCoursesBySemester),
     };
   } catch {
     return defaults;

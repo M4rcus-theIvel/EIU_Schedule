@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   Platform,
   Pressable,
   ScrollView,
@@ -9,6 +10,7 @@ import {
   useWindowDimensions,
   View,
 } from 'react-native';
+import { AuthExpiredError } from '../../eiuApi.ts';
 import {
   ensureNotificationSetup,
   sendSeatAlertNotification,
@@ -24,6 +26,8 @@ import {
   getBuiltInAuditProgram,
   normalizeCourseCode,
 } from '../../registration/builtInAuditPresets.ts';
+import { deriveCanonicalSemesterKey } from '../../registration/schedulerEngine.ts';
+import { formatDateInHoChiMinh } from '../../timetableLogic.ts';
 import {
   createDefaultRegistrationState,
   deleteCustomAuditTemplate,
@@ -49,6 +53,7 @@ import type {
 } from '../../registration/types.ts';
 import type { AppTheme } from '../../theme.ts';
 import type { ClassSession } from '../../types.ts';
+import { AnimatedSegmentedBar } from '../AnimatedSegmentedBar.tsx';
 import { RefreshIcon } from '../Icons.tsx';
 import { GlassSurface } from '../LiquidGlass.tsx';
 import { AuditView } from './AuditView.tsx';
@@ -63,6 +68,8 @@ interface RegistrationHubViewProps {
   studentId: string;
   studentName: string;
   currentSessions: ClassSession[];
+  currentSemesterCode?: number | null;
+  onAuthExpired?: () => void;
   onRefreshMainTimetable: () => Promise<void>;
 }
 
@@ -78,12 +85,43 @@ export function RegistrationHubView({
   studentId,
   studentName,
   currentSessions,
+  currentSemesterCode = null,
+  onAuthExpired,
   onRefreshMainTimetable,
 }: RegistrationHubViewProps) {
   const { width } = useWindowDimensions();
   const isWide = width >= 960;
 
   const [subTab, setSubTab] = useState<SubTab>('audit');
+  const subTabSlideX = useRef(new Animated.Value(0)).current;
+  const subTabOpacity = useRef(new Animated.Value(1)).current;
+
+  const handleSelectSubTab = useCallback(
+    (next: SubTab) => {
+      if (next === subTab) return;
+      const oldIdx = SUB_TABS.findIndex((t) => t.id === subTab);
+      const newIdx = SUB_TABS.findIndex((t) => t.id === next);
+      const enterX = newIdx > oldIdx ? 18 : -18;
+      setSubTab(next);
+      subTabSlideX.setValue(enterX);
+      subTabOpacity.setValue(0.72);
+      Animated.parallel([
+        Animated.spring(subTabSlideX, {
+          toValue: 0,
+          damping: 26,
+          stiffness: 340,
+          mass: 0.72,
+          useNativeDriver: true,
+        }),
+        Animated.timing(subTabOpacity, {
+          toValue: 1,
+          duration: 160,
+          useNativeDriver: true,
+        }),
+      ]).start();
+    },
+    [subTab, subTabOpacity, subTabSlideX],
+  );
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState('');
@@ -139,9 +177,14 @@ export function RegistrationHubView({
       if (offerRes.status === 'fulfilled') setOfferings(offerRes.value);
       if (regRes.status === 'fulfilled') setRegisteredSections(regRes.value.sections);
 
-      const failures = [gradesRes, ctdtRes, offerRes, regRes].filter((r) => r.status === 'rejected');
+      const failures = [gradesRes, ctdtRes, offerRes, regRes].filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      if (failures.some((r) => r.reason instanceof AuthExpiredError)) {
+        onAuthExpired?.();
+      }
       if (failures.length === 4) {
-        const firstReason = failures[0] as PromiseRejectedResult;
+        const firstReason = failures[0];
         setSyncError(
           firstReason.reason instanceof Error
             ? firstReason.reason.message
@@ -250,26 +293,111 @@ export function RegistrationHubView({
     return getBuiltInAuditProgram(userState.selectedPresetId) ?? getBuiltInAuditProgram('cit-pm-k2023');
   }, [userState.selectedPresetId, customTemplates, ctdt, studentId]);
 
+  const todayYmd = formatDateInHoChiMinh(new Date());
+
+  const activeRegisteredCourseCodes = useMemo(() => {
+    const timetableHasActiveSessions = currentSessions.some(
+      (s) => !s.isCancelled && (!s.date || s.date >= todayYmd),
+    );
+    if (!offerings?.isLiveRegistrationOpen && currentSessions.length > 0 && !timetableHasActiveSessions) {
+      return [];
+    }
+    return registeredSections
+      .filter((sec) => {
+        if (sec.meetings.length === 0) return true;
+        return !sec.meetings.every((m) => Boolean(m.endDateYmd) && m.endDateYmd < todayYmd);
+      })
+      .map((s) => s.normalizedCode);
+  }, [currentSessions, offerings?.isLiveRegistrationOpen, registeredSections, todayYmd]);
+
   const reconciledAudit = useMemo(() => {
     if (!activeProgram) return null;
     return reconcileAudit({
       program: activeProgram,
       grades,
       currentSessions,
-      registeredCourseCodes: registeredSections.map((s) => s.normalizedCode),
+      registeredCourseCodes: activeRegisteredCourseCodes,
       openSections: offerings?.sections ?? [],
       overrides: userState.manualOverrides,
       ieltsScore: userState.ieltsScore,
+      todayYmd,
     });
   }, [
     activeProgram,
     grades,
     currentSessions,
-    registeredSections,
+    activeRegisteredCourseCodes,
     offerings,
     userState.manualOverrides,
     userState.ieltsScore,
+    todayYmd,
   ]);
+
+  const semesterDismissKey = useMemo(
+    () =>
+      deriveCanonicalSemesterKey(
+        offerings?.semesterCode,
+        offerings?.semesterName,
+        currentSemesterCode,
+      ),
+    [offerings?.semesterCode, offerings?.semesterName, currentSemesterCode],
+  );
+
+  const dismissedCourseCodes = useMemo(
+    () => userState.dismissedCoursesBySemester?.[semesterDismissKey] ?? [],
+    [userState.dismissedCoursesBySemester, semesterDismissKey],
+  );
+
+  const includeCompletedGroupCourses = userState.preferences.includeCompletedGroupCourses === true;
+
+  const handleToggleIncludeCompletedGroups = () => {
+    persistState((prev) => ({
+      ...prev,
+      preferences: {
+        ...prev.preferences,
+        includeCompletedGroupCourses: !(prev.preferences.includeCompletedGroupCourses === true),
+      },
+    }));
+  };
+
+  const handleDismissCourseThisSemester = (courseCode: string) => {
+    const norm = normalizeCourseCode(courseCode);
+    if (!norm) return;
+    persistState((prev) => {
+      const map = { ...(prev.dismissedCoursesBySemester ?? {}) };
+      const curr = map[semesterDismissKey] ?? [];
+      if (!curr.includes(norm)) {
+        map[semesterDismissKey] = [...curr, norm];
+      }
+      return {
+        ...prev,
+        dismissedCoursesBySemester: map,
+        preferences: {
+          ...prev.preferences,
+          pinnedCourseCodes: prev.preferences.pinnedCourseCodes.filter((c) => c !== norm),
+        },
+      };
+    });
+  };
+
+  const handleRestoreDismissedCourse = (courseCode: string) => {
+    const norm = normalizeCourseCode(courseCode);
+    persistState((prev) => {
+      const map = { ...(prev.dismissedCoursesBySemester ?? {}) };
+      const nextList = (map[semesterDismissKey] ?? []).filter((c) => c !== norm);
+      if (nextList.length > 0) map[semesterDismissKey] = nextList;
+      else delete map[semesterDismissKey];
+      return { ...prev, dismissedCoursesBySemester: map };
+    });
+  };
+
+  const handleRestoreAllDismissedCourses = () => {
+    persistState((prev) => {
+      const map = { ...(prev.dismissedCoursesBySemester ?? {}) };
+      delete map[semesterDismissKey];
+      return { ...prev, dismissedCoursesBySemester: map };
+    });
+  };
 
   const activeDraft =
     userState.draftPlans.find((d) => d.id === userState.activeDraftId) ??
@@ -476,136 +604,145 @@ export function RegistrationHubView({
         </View>
       ) : null}
 
-      {/* Sub-tab Segmented Bar */}
-      <GlassSurface theme={theme} variant="chrome" radius={999} contentStyle={styles.subTabBar}>
-        {SUB_TABS.map((t) => {
-          const active = subTab === t.id;
-          return (
-            <Pressable
-              key={t.id}
-              onPress={() => setSubTab(t.id)}
-              style={[
-                styles.subTabBtn,
-                active && { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder, borderWidth: 1 },
-              ]}
-            >
-              <Text
-                numberOfLines={1}
-                style={[styles.subTabText, { color: active ? theme.accentText : theme.textSecondary }]}
-              >
-                {t.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </GlassSurface>
+      {/* Sub-tab Animated Sliding Pill Bar */}
+      <AnimatedSegmentedBar<SubTab>
+        options={SUB_TABS}
+        value={subTab}
+        onChange={handleSelectSubTab}
+        theme={theme}
+        variant="accentSoft"
+        radius={999}
+        itemHeight={34}
+        pad={4}
+        textSize={11.5}
+      />
 
-      {/* Active Sub-view */}
-      {subTab === 'audit' ? (
-        <AuditView
-          theme={theme}
-          studentId={studentId}
-          studentName={studentName}
-          audit={reconciledAudit}
-          selectedPresetId={userState.selectedPresetId}
-          customTemplates={customTemplates}
-          ieltsScore={userState.ieltsScore}
-          pinnedCodes={userState.preferences.pinnedCourseCodes}
-          overrides={userState.manualOverrides}
-          onSelectPreset={(presetId) => persistState((p) => ({ ...p, selectedPresetId: presetId }))}
-          onSaveImportedTemplate={handleSaveImportedTemplate}
-          onDeleteCustomTemplate={handleDeleteCustomTemplate}
-          onChangeIelts={(score) => persistState((p) => ({ ...p, ieltsScore: score }))}
-          onTogglePin={handleTogglePin}
-          onToggleWaive={handleToggleWaive}
-          onResetPlanningData={handleResetPlanningData}
-        />
-      ) : null}
+      {/* Active Sub-view with directional slide/fade */}
+      <Animated.View
+        style={{
+          transform: [{ translateX: subTabSlideX }],
+          opacity: subTabOpacity,
+        }}
+      >
+        {subTab === 'audit' ? (
+          <AuditView
+            theme={theme}
+            studentId={studentId}
+            studentName={studentName}
+            audit={reconciledAudit}
+            selectedPresetId={userState.selectedPresetId}
+            customTemplates={customTemplates}
+            ieltsScore={userState.ieltsScore}
+            pinnedCodes={userState.preferences.pinnedCourseCodes}
+            overrides={userState.manualOverrides}
+            includeCompletedGroupCourses={includeCompletedGroupCourses}
+            dismissedCourseCodes={dismissedCourseCodes}
+            onToggleIncludeCompletedGroups={handleToggleIncludeCompletedGroups}
+            onDismissCourse={handleDismissCourseThisSemester}
+            onRestoreDismissedCourse={handleRestoreDismissedCourse}
+            onRestoreAllDismissedCourses={handleRestoreAllDismissedCourses}
+            onSelectPreset={(presetId) => persistState((p) => ({ ...p, selectedPresetId: presetId }))}
+            onSaveImportedTemplate={handleSaveImportedTemplate}
+            onDeleteCustomTemplate={handleDeleteCustomTemplate}
+            onChangeIelts={(score) => persistState((p) => ({ ...p, ieltsScore: score }))}
+            onTogglePin={handleTogglePin}
+            onToggleWaive={handleToggleWaive}
+            onResetPlanningData={handleResetPlanningData}
+          />
+        ) : null}
 
-      {subTab === 'search' ? (
-        <TimeSlotSearchView
-          theme={theme}
-          audit={reconciledAudit}
-          openSections={offerings?.sections ?? []}
-          activeDraftSections={activeDraftSections}
-          watchedIds={watchedIds}
-          onAddSectionToDraft={handleAddSectionToDraft}
-          onToggleWatchSection={(sec) => void handleToggleWatch(sec)}
-        />
-      ) : null}
+        {subTab === 'search' ? (
+          <TimeSlotSearchView
+            theme={theme}
+            audit={reconciledAudit}
+            openSections={offerings?.sections ?? []}
+            activeDraftSections={activeDraftSections}
+            watchedIds={watchedIds}
+            includeCompletedGroupCourses={includeCompletedGroupCourses}
+            dismissedCourseCodes={dismissedCourseCodes}
+            onAddSectionToDraft={handleAddSectionToDraft}
+            onToggleWatchSection={(sec) => void handleToggleWatch(sec)}
+          />
+        ) : null}
 
-      {subTab === 'scheduler' ? (
-        <AutoSchedulerView
-          theme={theme}
-          audit={reconciledAudit}
-          openSections={offerings?.sections ?? []}
-          preferences={userState.preferences}
-          onUpdatePreferences={(next: SchedulerPreferences) =>
-            persistState((p) => ({ ...p, preferences: next }))
-          }
-          onSaveRecommendationAsDraft={handleSaveRecommendationAsDraft}
-        />
-      ) : null}
+        {subTab === 'scheduler' ? (
+          <AutoSchedulerView
+            theme={theme}
+            audit={reconciledAudit}
+            openSections={offerings?.sections ?? []}
+            preferences={userState.preferences}
+            dismissedCourseCodes={dismissedCourseCodes}
+            onToggleIncludeCompletedGroups={handleToggleIncludeCompletedGroups}
+            onDismissCourse={handleDismissCourseThisSemester}
+            onRestoreDismissedCourse={handleRestoreDismissedCourse}
+            onRestoreAllDismissedCourses={handleRestoreAllDismissedCourses}
+            onUpdatePreferences={(next: SchedulerPreferences) =>
+              persistState((p) => ({ ...p, preferences: next }))
+            }
+            onSaveRecommendationAsDraft={handleSaveRecommendationAsDraft}
+          />
+        ) : null}
 
-      {subTab === 'plans' ? (
-        <DraftPlansAndLiveRegView
-          theme={theme}
-          offerings={offerings}
-          registeredSections={registeredSections}
-          draftPlans={userState.draftPlans}
-          activeDraftId={userState.activeDraftId}
-          watchlist={userState.watchlist}
-          onSelectDraft={(draftId) => persistState((p) => ({ ...p, activeDraftId: draftId }))}
-          onCreateEmptyDraft={() => {
-            const letter = String.fromCharCode(65 + (userState.draftPlans.length % 26));
-            const newDraft: DraftSchedulePlan = {
-              id: `draft-${Date.now().toString(36)}`,
-              name: `Phương án ${letter}`,
-              semesterName: offerings?.semesterName ?? '',
-              sectionIds: [],
-              backupSectionIdsByCourse: {},
-              updatedAt: new Date().toISOString(),
-            };
-            persistState((p) => ({ ...p, draftPlans: [newDraft, ...p.draftPlans], activeDraftId: newDraft.id }));
-          }}
-          onDeleteDraft={(draftId) =>
-            persistState((p) => {
-              const next = p.draftPlans.filter((d) => d.id !== draftId);
-              return { ...p, draftPlans: next, activeDraftId: next[0]?.id ?? null };
-            })
-          }
-          onRemoveSectionFromDraft={(sectionId) =>
-            persistState((p) => ({
-              ...p,
-              draftPlans: p.draftPlans.map((d) =>
-                d.id === (activeDraft?.id ?? '')
-                  ? { ...d, sectionIds: d.sectionIds.filter((id) => id !== sectionId) }
-                  : d,
-              ),
-            }))
-          }
-          onSwapWithBackup={(oldId, backupId) =>
-            persistState((p) => ({
-              ...p,
-              draftPlans: p.draftPlans.map((d) => {
-                if (d.id !== (activeDraft?.id ?? '')) return d;
-                return {
-                  ...d,
-                  sectionIds: d.sectionIds.map((id) => (id === oldId ? backupId : id)),
-                };
-              }),
-            }))
-          }
-          onRemoveWatch={(idToHoc) =>
-            persistState((p) => ({
-              ...p,
-              watchlist: p.watchlist.filter((w) => w.idToHoc !== idToHoc),
-            }))
-          }
-          onCheckWatchlistNow={checkWatchlistSeats}
-          onAfterMutations={handleAfterMutations}
-        />
-      ) : null}
+        {subTab === 'plans' ? (
+          <DraftPlansAndLiveRegView
+            theme={theme}
+            offerings={offerings}
+            registeredSections={registeredSections}
+            draftPlans={userState.draftPlans}
+            activeDraftId={userState.activeDraftId}
+            watchlist={userState.watchlist}
+            onSelectDraft={(draftId) => persistState((p) => ({ ...p, activeDraftId: draftId }))}
+            onCreateEmptyDraft={() => {
+              const letter = String.fromCharCode(65 + (userState.draftPlans.length % 26));
+              const newDraft: DraftSchedulePlan = {
+                id: `draft-${Date.now().toString(36)}`,
+                name: `Phương án ${letter}`,
+                semesterName: offerings?.semesterName ?? '',
+                sectionIds: [],
+                backupSectionIdsByCourse: {},
+                updatedAt: new Date().toISOString(),
+              };
+              persistState((p) => ({ ...p, draftPlans: [newDraft, ...p.draftPlans], activeDraftId: newDraft.id }));
+            }}
+            onDeleteDraft={(draftId) =>
+              persistState((p) => {
+                const next = p.draftPlans.filter((d) => d.id !== draftId);
+                return { ...p, draftPlans: next, activeDraftId: next[0]?.id ?? null };
+              })
+            }
+            onRemoveSectionFromDraft={(sectionId) =>
+              persistState((p) => ({
+                ...p,
+                draftPlans: p.draftPlans.map((d) =>
+                  d.id === (activeDraft?.id ?? '')
+                    ? { ...d, sectionIds: d.sectionIds.filter((id) => id !== sectionId) }
+                    : d,
+                ),
+              }))
+            }
+            onSwapWithBackup={(oldId, backupId) =>
+              persistState((p) => ({
+                ...p,
+                draftPlans: p.draftPlans.map((d) => {
+                  if (d.id !== (activeDraft?.id ?? '')) return d;
+                  return {
+                    ...d,
+                    sectionIds: d.sectionIds.map((id) => (id === oldId ? backupId : id)),
+                  };
+                }),
+              }))
+            }
+            onRemoveWatch={(idToHoc) =>
+              persistState((p) => ({
+                ...p,
+                watchlist: p.watchlist.filter((w) => w.idToHoc !== idToHoc),
+              }))
+            }
+            onCheckWatchlistNow={checkWatchlistSeats}
+            onAfterMutations={handleAfterMutations}
+          />
+        ) : null}
+      </Animated.View>
     </ScrollView>
   );
 }

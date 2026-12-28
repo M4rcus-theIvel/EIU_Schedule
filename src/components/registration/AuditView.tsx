@@ -14,6 +14,7 @@ import { buildStyledAuditXlsxBytes } from '../../registration/auditExporter.ts';
 import { listAuditWorkbookSheets, parseAuditWorkbook } from '../../registration/auditParser.ts';
 import { BUILT_IN_AUDIT_PRESETS, normalizeCourseCode } from '../../registration/builtInAuditPresets.ts';
 import { exportXlsxBytes } from '../../registration/fileExport.ts';
+import { isAuditCourseSuggestible } from '../../registration/schedulerEngine.ts';
 import {
   fetchGoogleSheetAuditNative,
   pickAuditSpreadsheetFile,
@@ -51,6 +52,12 @@ interface AuditViewProps {
   ieltsScore: number;
   pinnedCodes: string[];
   overrides: CourseManualOverrideMap;
+  includeCompletedGroupCourses: boolean;
+  dismissedCourseCodes: string[];
+  onToggleIncludeCompletedGroups: () => void;
+  onDismissCourse: (courseCode: string) => void;
+  onRestoreDismissedCourse: (courseCode: string) => void;
+  onRestoreAllDismissedCourses: () => void;
   onSelectPreset: (presetId: string) => void;
   onSaveImportedTemplate: (program: AuditProgram, label: string) => Promise<void>;
   onDeleteCustomTemplate: (templateId: string) => Promise<void>;
@@ -68,6 +75,8 @@ function getStatusBadge(status: ReconciledCourse['status'], theme: AppTheme) {
       return { label: 'Đã miễn', bg: theme.tealSoftBg, border: theme.tealSoftBorder, text: theme.tealText };
     case 'in_progress':
       return { label: 'Đang học', bg: theme.accentSoftBg, border: theme.accentSoftBorder, text: theme.accentText };
+    case 'waiting_grade':
+      return { label: 'Đang đợi điểm', bg: theme.makeupSoftBg, border: theme.makeupSoftBorder, text: theme.makeupText };
     case 'failed_retake':
       return { label: 'Học lại', bg: theme.makeupSoftBg, border: theme.makeupSoftBorder, text: theme.makeupText };
     case 'eligible_open':
@@ -90,6 +99,12 @@ export function AuditView({
   customTemplates,
   ieltsScore,
   pinnedCodes,
+  includeCompletedGroupCourses,
+  dismissedCourseCodes,
+  onToggleIncludeCompletedGroups,
+  onDismissCourse,
+  onRestoreDismissedCourse,
+  onRestoreAllDismissedCourses,
   onSelectPreset,
   onSaveImportedTemplate,
   onDeleteCustomTemplate,
@@ -112,10 +127,16 @@ export function AuditView({
   const [googleUrl, setGoogleUrl] = useState('');
   const [importing, setImporting] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [showDismissedList, setShowDismissedList] = useState(false);
 
   const pinnedSet = useMemo(
     () => new Set(pinnedCodes.map((c) => normalizeCourseCode(c))),
     [pinnedCodes],
+  );
+
+  const dismissedSet = useMemo(
+    () => new Set(dismissedCourseCodes.map((c) => normalizeCourseCode(c))),
+    [dismissedCourseCodes],
   );
 
   const handlePickFile = async () => {
@@ -230,18 +251,42 @@ export function AuditView({
               c.row.name.toLowerCase().includes(q);
             if (!hit) return false;
           }
-          if (filter === 'open') return c.openSectionCount > 0 && c.status !== 'passed' && c.status !== 'waived';
+          if (filter === 'open') {
+            return (
+              c.openSectionCount > 0 &&
+              isAuditCourseSuggestible(c, {
+                includeCompletedGroupCourses,
+                dismissedSet,
+                pinnedSet,
+              })
+            );
+          }
           if (filter === 'remaining') {
-            return c.status === 'eligible_open' || c.status === 'eligible_closed' || c.status === 'failed_retake';
+            if (dismissedSet.has(normalizeCourseCode(c.row.code))) return false;
+            return (
+              c.status === 'eligible_open' ||
+              c.status === 'eligible_closed' ||
+              c.status === 'failed_retake' ||
+              (includeCompletedGroupCourses &&
+                c.status === 'elective_completed_excess' &&
+                c.blockedReasons.length === 0)
+            );
           }
           if (filter === 'blocked') return c.status === 'blocked_prereq';
-          if (filter === 'done') return c.status === 'passed' || c.status === 'waived' || c.status === 'in_progress';
+          if (filter === 'done') {
+            return (
+              c.status === 'passed' ||
+              c.status === 'waived' ||
+              c.status === 'in_progress' ||
+              c.status === 'waiting_grade'
+            );
+          }
           return true;
         });
         return { ...bl, filteredCourses: items };
       })
       .filter((bl) => bl.filteredCourses.length > 0);
-  }, [audit, filter, searchText]);
+  }, [audit, dismissedSet, filter, includeCompletedGroupCourses, pinnedSet, searchText]);
 
   const progressPct = audit && audit.totalRequiredCredits > 0
     ? Math.min(100, Math.round((audit.totalEarnedCredits / audit.totalRequiredCredits) * 100))
@@ -411,7 +456,11 @@ export function AuditView({
           </View>
 
           <Text style={[styles.summarySub, { color: theme.textMuted }]}>
-            Tiến độ {progressPct}% · Đang học {audit.totalInProgressCredits} TC · Miễn {audit.totalWaivedCredits} TC
+            Tiến độ {progressPct}% · Đang học kỳ này {audit.totalInProgressCredits} TC
+            {audit.totalWaitingGradeCredits > 0
+              ? ` · Đợi điểm ${audit.totalWaitingGradeCredits} TC`
+              : ''}{' '}
+            · Miễn {audit.totalWaivedCredits} TC
             {audit.program.isReferenceOnly ? ' · Khung tham khảo CIT' : ''}
           </Text>
 
@@ -510,6 +559,81 @@ export function AuditView({
             );
           })}
         </ScrollView>
+
+        {filter === 'open' || filter === 'remaining' ? (
+          <View style={styles.suggestionControls}>
+            <View style={styles.suggestionToggleRow}>
+              <Pressable
+                onPress={onToggleIncludeCompletedGroups}
+                style={[
+                  styles.filterChip,
+                  {
+                    backgroundColor: includeCompletedGroupCourses ? theme.tealSoftBg : theme.wellBg,
+                    borderColor: includeCompletedGroupCourses ? theme.teal : theme.wellBorder,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.filterText,
+                    { color: includeCompletedGroupCourses ? theme.tealText : theme.textSecondary },
+                  ]}
+                >
+                  {includeCompletedGroupCourses ? '✓ Hiện cả nhóm đã đủ TC' : 'Hiện cả nhóm đã đủ TC'}
+                </Text>
+              </Pressable>
+
+              {dismissedCourseCodes.length > 0 ? (
+                <Pressable
+                  onPress={() => setShowDismissedList((p) => !p)}
+                  style={[
+                    styles.filterChip,
+                    { backgroundColor: theme.makeupSoftBg, borderColor: theme.makeupSoftBorder },
+                  ]}
+                >
+                  <Text style={[styles.filterText, { color: theme.makeupText }]}>
+                    Đã ẩn {dismissedCourseCodes.length} môn kỳ này {showDismissedList ? '▲' : '▼'}
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
+
+            {showDismissedList && dismissedCourseCodes.length > 0 ? (
+              <View style={[styles.dismissedBox, { backgroundColor: theme.wellBg, borderColor: theme.wellBorder }]}>
+                <View style={styles.dismissedChipWrap}>
+                  {dismissedCourseCodes.map((code) => (
+                    <Pressable
+                      key={code}
+                      onPress={() => onRestoreDismissedCourse(code)}
+                      style={[
+                        styles.restoreChip,
+                        { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder },
+                      ]}
+                    >
+                      <Text style={[styles.restoreChipText, { color: theme.accentText }]}>
+                        {code} · Khôi phục
+                      </Text>
+                    </Pressable>
+                  ))}
+                  <Pressable
+                    onPress={() => {
+                      onRestoreAllDismissedCourses();
+                      setShowDismissedList(false);
+                    }}
+                    style={[
+                      styles.restoreChip,
+                      { backgroundColor: theme.successSoftBg, borderColor: theme.successSoftBorder },
+                    ]}
+                  >
+                    <Text style={[styles.restoreChipText, { color: theme.successText }]}>
+                      Khôi phục tất cả
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+          </View>
+        ) : null}
       </View>
 
       {/* Course Blocks */}
@@ -605,7 +729,9 @@ export function AuditView({
                       ) : null}
                       {c.advisoryWarnings.length > 0 ? (
                         <Text style={[styles.warnLine, { color: theme.makeupText }]}>
-                          Gợi ý tham khảo: {c.advisoryWarnings.join(' · ')}
+                          {c.advisoryWarnings
+                            .map((w) => (w.startsWith('Đợi điểm') ? w : `Gợi ý tham khảo: ${w}`))
+                            .join(' · ')}
                         </Text>
                       ) : null}
                     </View>
@@ -637,6 +763,26 @@ export function AuditView({
                       >
                         <CheckIcon size={12} color={c.manualOverride ? theme.teal : theme.textMuted} />
                       </Pressable>
+                      {c.status !== 'passed' &&
+                      c.status !== 'waived' &&
+                      c.status !== 'in_progress' &&
+                      c.status !== 'waiting_grade' &&
+                      c.status !== 'blocked_prereq' &&
+                      !dismissedSet.has(normalizeCourseCode(c.row.code)) ? (
+                        <Pressable
+                          onPress={() => onDismissCourse(c.row.code)}
+                          style={[
+                            styles.iconActionBtn,
+                            {
+                              backgroundColor: theme.dangerSoftBg,
+                              borderColor: theme.dangerSoftBorder,
+                            },
+                          ]}
+                          accessibilityLabel={`Không gợi ý ${c.row.code} trong kỳ này`}
+                        >
+                          <CloseIcon size={12} color={theme.danger} />
+                        </Pressable>
+                      ) : null}
                     </View>
                   </View>
                 );
@@ -890,6 +1036,12 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   filterText: { fontSize: 11.5, fontWeight: '700' },
+  suggestionControls: { gap: 6 },
+  suggestionToggleRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  dismissedBox: { borderRadius: 12, borderWidth: 1, padding: 8 },
+  dismissedChipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  restoreChip: { borderRadius: 999, borderWidth: 1, paddingHorizontal: 9, paddingVertical: 5 },
+  restoreChipText: { fontSize: 10.5, fontWeight: '700' },
   emptyTitle: { fontSize: 14, fontWeight: '700' },
   blockHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   blockTitle: { fontSize: 13.5, fontWeight: '800', flex: 1 },

@@ -2,7 +2,12 @@ import * as BackgroundTask from 'expo-background-task';
 import * as Notifications from 'expo-notifications';
 import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
-import { AuthExpiredError, fetchCurrentTimetable, signOutGoogleSafely } from './eiuApi.ts';
+import {
+  AuthExpiredError,
+  bumpAuthEpoch,
+  fetchCurrentTimetable,
+  signOutGoogleSafely,
+} from './eiuApi.ts';
 import { fetchOpenOfferings } from './registration/aaoRegistrationApi.ts';
 import {
   clearVolatileRegistrationCache,
@@ -19,6 +24,7 @@ import {
   loadCachedTimetable,
   loadMorningTime,
   saveCachedTimetable,
+  saveLastAuthMethod,
   setAuthExpiredNotified,
   wipeSavedPassword,
 } from './storage.ts';
@@ -61,6 +67,7 @@ let channelsInitialized = false;
 
 export function bumpSessionEpoch(): number {
   sessionEpoch += 1;
+  bumpAuthEpoch();
   return sessionEpoch;
 }
 
@@ -391,6 +398,7 @@ export async function logoutAndCleanup(): Promise<void> {
   await Promise.all([
     clearAuthSession(),
     wipeSavedPassword(),
+    saveLastAuthMethod(null),
     clearCachedTimetable(),
     clearChangeHistory(),
     clearVolatileRegistrationCache(),

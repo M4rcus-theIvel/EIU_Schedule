@@ -141,10 +141,116 @@ test('reconcileAudit resolves retakes, comma-decimal GPA, IELTS gates, and coupl
 
   const byCode = new Map(reconciled.allCourses.map((c) => [c.row.code, c]));
   assert.equal(byCode.get('MATH 103')?.status, 'passed');
-  assert.equal(byCode.get('CSE 100')?.status, 'in_progress');
+  // Ungraded course with no active timetable/registration belongs to previous term -> waiting_grade
+  assert.equal(byCode.get('CSE 100')?.status, 'waiting_grade');
+  assert.equal(reconciled.totalInProgressCredits, 0);
+  assert.equal(reconciled.totalWaitingGradeCredits, 4);
   // STAT 101 has OR prereq MATH 111 / MATH 103 -> satisfied by MATH 103
   assert.equal(byCode.get('STAT 101')?.status, 'eligible_closed');
+  // CSE 103 requires CSE 100 (waiting_grade) -> provisionally unlocked with advisory warning
+  assert.equal(byCode.get('CSE 103')?.status, 'eligible_closed');
+  assert.deepEqual(byCode.get('CSE 103')?.advisoryWarnings, ['Đợi điểm TQ: CSE 100']);
   // Coupled sequence LNGS-J is incomplete so J101 should NOT count credits yet
   const elecGe = reconciled.blocks.find((b) => b.courses.some((c) => c.row.code === 'LNGS-J101'));
   assert.equal(elecGe?.earnedCredits, 0);
+});
+
+test('reconcileAudit distinguishes active in_progress vs past-term waiting_grade MATH 104', () => {
+  const bytes = buildSyntheticAuditWorkbookBytes();
+  const { program } = parseAuditWorkbook(bytes);
+
+  const grades: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20261,
+        ten_hoc_ky: 'HK1 2026-2027',
+        ds_diem_mon_hoc: [
+          { ma_mon: 'MATH 111', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+        ],
+      },
+    ],
+  };
+
+  // Active current-term session for CSE 100 (>= todayYmd) + finished session check
+  const activeAudit = reconcileAudit({
+    program,
+    grades,
+    currentSessions: [
+      {
+        sessionId: 'tkb:1',
+        courseGroupKey: 'CSE100-01',
+        date: '2027-01-15',
+        dayOfWeek: 6,
+        subjectCode: 'CSE 100',
+        subjectName: 'Nhập môn CNTT',
+        group: '01',
+        startPeriod: 1,
+        periodCount: 4,
+        startTime: '07:30',
+        endTime: '09:30',
+        room: 'B3.101',
+        campus: 'EIU',
+        lecturer: 'GV A',
+        onlineLink: '',
+        note: '',
+        isMakeup: false,
+        isCancelled: false,
+        cancelReason: '',
+      },
+    ],
+    registeredCourseCodes: [],
+    openSections: [],
+    overrides: {},
+    ieltsScore: 6.0,
+    todayYmd: '2026-12-28',
+  });
+
+  const byCode = new Map(activeAudit.allCourses.map((c) => [c.row.code, c]));
+  assert.equal(byCode.get('CSE 100')?.status, 'in_progress');
+  assert.equal(byCode.get('MATH 111')?.status, 'waiting_grade');
+  assert.equal(activeAudit.totalInProgressCredits, 4);
+  assert.equal(activeAudit.totalWaitingGradeCredits, 4);
+  assert.equal(activeAudit.totalEarnedCredits, 0);
+  // STAT 101 requires MATH 111 / MATH 103 -> provisionally unlocked while waiting for MATH 111 grade
+  assert.equal(byCode.get('STAT 101')?.status, 'eligible_closed');
+  assert.deepEqual(byCode.get('STAT 101')?.advisoryWarnings, ['Đợi điểm TQ: MATH 111']);
+
+  // Finished semester timetable (all session dates < todayYmd) moves ungraded CSE 100 to waiting_grade
+  const endedAudit = reconcileAudit({
+    program,
+    grades: null,
+    currentSessions: [
+      {
+        sessionId: 'tkb:past',
+        courseGroupKey: 'CSE100-01',
+        date: '2026-11-10',
+        dayOfWeek: 3,
+        subjectCode: 'CSE 100',
+        subjectName: 'Nhập môn CNTT',
+        group: '01',
+        startPeriod: 1,
+        periodCount: 4,
+        startTime: '07:30',
+        endTime: '09:30',
+        room: 'B3.101',
+        campus: 'EIU',
+        lecturer: 'GV A',
+        onlineLink: '',
+        note: '',
+        isMakeup: false,
+        isCancelled: false,
+        cancelReason: '',
+      },
+    ],
+    registeredCourseCodes: [],
+    openSections: [],
+    overrides: {},
+    ieltsScore: 6.0,
+    todayYmd: '2026-12-28',
+  });
+
+  const endedByCode = new Map(endedAudit.allCourses.map((c) => [c.row.code, c]));
+  assert.equal(endedByCode.get('CSE 100')?.status, 'waiting_grade');
+  assert.equal(endedAudit.totalInProgressCredits, 0);
+  assert.equal(endedAudit.totalWaitingGradeCredits, 4);
 });

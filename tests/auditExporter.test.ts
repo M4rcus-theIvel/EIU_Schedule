@@ -38,6 +38,7 @@ test('buildStyledAuditXlsxBytes satisfies Desktop Excel OOXML invariants and rou
           ds_diem_mon_hoc: [
             { ma_mon: 'POLS 132', so_tin_chi: 3, diem_tk: '9.0', diem_tk_so: '4.0', diem_tk_chu: 'A', ket_qua: 1 },
             { ma_mon: 'CSE 100', so_tin_chi: 4, diem_tk: '8.4', diem_tk_so: '3.5', diem_tk_chu: 'B+', ket_qua: 1 },
+            { ma_mon: 'MATH 104', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
           ],
         },
       ],
@@ -108,5 +109,8 @@ test('buildStyledAuditXlsxBytes satisfies Desktop Excel OOXML invariants and rou
   const s1Rows = xlsx.utils.sheet_to_json<unknown[]>(wb.Sheets['Audit CTDT'], { header: 1 });
   assert.equal(s1Rows[2]?.[7], 3.6); // GPA 4.0
   assert.equal(s1Rows[2]?.[9], 8.7); // GPA 10.0
+  assert.equal(sheet1Xml.includes('Đang đợi điểm'), true);
+  assert.equal(sheet2Xml.includes('Đang đợi điểm'), true);
+  assert.equal(s1Rows[4]?.[0], 'Đang đợi điểm');
   assert.equal(sanitizeSheetName('Bad:Name/With*Chars?AndVeryLongSuffix123456789').length <= 31, true);
 });

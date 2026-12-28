@@ -17,8 +17,10 @@ import {
 import {
   clearAuthSession,
   loadAuthSession,
+  loadLastAuthMethod,
   loadPasswordCredentials,
   saveAuthSession,
+  saveLastAuthMethod,
   savePasswordCredentials,
   setAuthExpiredNotified,
   wipeSavedPassword,
@@ -40,6 +42,7 @@ import type {
   EiuLoginResponse,
   EiuSemesterData,
   EiuTimetableData,
+  SavedCredentials,
 } from './types.ts';
 
 export const EIU_PORTAL_ORIGIN = 'https://aao.eiu.edu.vn';
@@ -66,6 +69,26 @@ export class AuthExpiredError extends Error {
     super(message);
     this.name = 'AuthExpiredError';
   }
+}
+
+export class InvalidCredentialsError extends AuthExpiredError {
+  constructor(message = 'Sai tài khoản hoặc mật khẩu cổng AAO.') {
+    super(message);
+    this.name = 'InvalidCredentialsError';
+  }
+}
+
+let authEpoch = 0;
+let inFlightRenew: Promise<AuthSession> | null = null;
+
+export function bumpAuthEpoch(): number {
+  authEpoch += 1;
+  inFlightRenew = null;
+  return authEpoch;
+}
+
+export function getAuthEpoch(): number {
+  return authEpoch;
 }
 
 function encodeFormBody(fields: Record<string, string>): string {
@@ -112,6 +135,7 @@ export async function loginWithPassword(
   if (!cleanUser || !password) {
     throw new Error('Vui lòng nhập đầy đủ MSSV/Tài khoản và mật khẩu.');
   }
+  const startEpoch = getAuthEpoch();
   const { status, data } = await requestTokenEndpoint({
     grant_type: 'password',
     username: cleanUser,
@@ -122,13 +146,21 @@ export async function loginWithPassword(
   });
 
   if (status < 200 || status >= 300 || !data.access_token) {
-    throw new Error(
-      data.error_description || data.message || data.error || 'Sai tài khoản hoặc mật khẩu cổng AAO.',
-    );
+    const msg =
+      data.error_description || data.message || data.error || 'Sai tài khoản hoặc mật khẩu cổng AAO.';
+    if (isAuthRejectionStatus(status, data)) {
+      throw new InvalidCredentialsError(msg);
+    }
+    throw new Error(msg);
+  }
+
+  if (startEpoch !== getAuthEpoch()) {
+    throw new AuthExpiredError('Phiên đăng nhập đã thay đổi.');
   }
 
   const session = parseAuthSessionFromLoginPayload(data, 'password', cleanUser);
   await saveAuthSession(session);
+  await saveLastAuthMethod('password');
   if (rememberPassword) {
     await savePasswordCredentials({ username: cleanUser, password });
   } else {
@@ -138,7 +170,10 @@ export async function loginWithPassword(
   return session;
 }
 
-async function exchangeGoogleAccessToken(googleAccessToken: string): Promise<AuthSession> {
+async function exchangeGoogleAccessToken(
+  googleAccessToken: string,
+  startEpoch: number = getAuthEpoch(),
+): Promise<AuthSession> {
   const { status, data } = await requestTokenEndpoint({
     grant_type: 'password',
     username: 'user@gw',
@@ -148,19 +183,27 @@ async function exchangeGoogleAccessToken(googleAccessToken: string): Promise<Aut
     mgr: '1',
   });
   if (status < 200 || status >= 300 || !data.access_token) {
+    if (!isAuthRejectionStatus(status, data)) {
+      throw new Error(`Máy chủ EIU tạm thời phản hồi lỗi (${status}).`);
+    }
     const detail = data.error_description || data.message || data.error;
     throw new GoogleAudienceRejectedError(detail);
   }
+  if (startEpoch !== getAuthEpoch()) {
+    throw new AuthExpiredError('Phiên đăng nhập đã thay đổi.');
+  }
   const session = parseAuthSessionFromLoginPayload(data, 'google', 'eiu-google');
   await saveAuthSession(session);
+  await saveLastAuthMethod('google');
   await wipeSavedPassword();
   await setAuthExpiredNotified(false);
   return session;
 }
 
 export async function loginWithGoogleInteractive(): Promise<AuthSession> {
+  const startEpoch = getAuthEpoch();
   const accessToken = await signInInteractiveForAccessToken();
-  return exchangeGoogleAccessToken(accessToken);
+  return exchangeGoogleAccessToken(accessToken, startEpoch);
 }
 
 function isTokenExpiredPayload(status: number, body: EiuApiEnvelope<unknown>): boolean {
@@ -171,7 +214,43 @@ function isTokenExpiredPayload(status: number, body: EiuApiEnvelope<unknown>): b
   return false;
 }
 
-async function renewSession(current: AuthSession): Promise<AuthSession> {
+async function authenticateWithSavedPassword(
+  creds: SavedCredentials,
+  startEpoch: number,
+): Promise<AuthSession> {
+  const pwRes = await requestTokenEndpoint({
+    grant_type: 'password',
+    username: creds.username,
+    password: creds.password,
+    uri: `${EIU_PORTAL_ORIGIN}/#/home`,
+    vaitro: '',
+    mgr: '1',
+  });
+  if (pwRes.status >= 200 && pwRes.status < 300 && pwRes.data.access_token) {
+    if (startEpoch !== getAuthEpoch()) {
+      throw new AuthExpiredError('Phiên đăng nhập đã thay đổi.');
+    }
+    const updated = parseAuthSessionFromLoginPayload(pwRes.data, 'password', creds.username);
+    await saveAuthSession(updated);
+    await saveLastAuthMethod('password');
+    await setAuthExpiredNotified(false);
+    return updated;
+  }
+  if (isAuthRejectionStatus(pwRes.status, pwRes.data)) {
+    if (startEpoch === getAuthEpoch()) {
+      await Promise.all([wipeSavedPassword(), clearAuthSession()]);
+    }
+    throw new InvalidCredentialsError(
+      'Mật khẩu AAO đã thay đổi hoặc không còn hợp lệ. Vui lòng đăng nhập lại.',
+    );
+  }
+  throw new Error(`Máy chủ EIU tạm thời phản hồi lỗi (${pwRes.status}).`);
+}
+
+async function renewSessionInternal(
+  current: AuthSession,
+  startEpoch: number,
+): Promise<AuthSession> {
   // 1. Try EIU refresh_token first
   if (current.refreshToken) {
     const refreshRes = await requestTokenEndpoint({
@@ -179,6 +258,9 @@ async function renewSession(current: AuthSession): Promise<AuthSession> {
       refresh_token: current.refreshToken,
     });
     if (refreshRes.status >= 200 && refreshRes.status < 300 && refreshRes.data.access_token) {
+      if (startEpoch !== getAuthEpoch()) {
+        throw new AuthExpiredError('Phiên đăng nhập đã thay đổi.');
+      }
       const updated = parseAuthSessionFromLoginPayload(
         refreshRes.data,
         current.authMethod,
@@ -189,53 +271,113 @@ async function renewSession(current: AuthSession): Promise<AuthSession> {
       await setAuthExpiredNotified(false);
       return updated;
     }
+    if (!isAuthRejectionStatus(refreshRes.status, refreshRes.data)) {
+      throw new Error(`Máy chủ EIU tạm thời phản hồi lỗi (${refreshRes.status}).`);
+    }
   }
 
-  // 2. Fallback: opt-in saved AAO password (wipe immediately on invalid credentials to avoid lockout)
-  if (current.authMethod === 'password') {
-    const creds = await loadPasswordCredentials();
-    if (creds) {
-      const pwRes = await requestTokenEndpoint({
-        grant_type: 'password',
-        username: creds.username,
-        password: creds.password,
-        uri: `${EIU_PORTAL_ORIGIN}/#/home`,
-        vaitro: '',
-        mgr: '1',
-      });
-      if (pwRes.status >= 200 && pwRes.status < 300 && pwRes.data.access_token) {
-        const updated = parseAuthSessionFromLoginPayload(pwRes.data, 'password', creds.username);
-        await saveAuthSession(updated);
-        await setAuthExpiredNotified(false);
-        return updated;
-      }
-      if (isAuthRejectionStatus(pwRes.status, pwRes.data)) {
-        await wipeSavedPassword();
-        throw new AuthExpiredError('Mật khẩu AAO đã thay đổi hoặc không còn hợp lệ. Vui lòng đăng nhập lại.');
-      }
-      throw new Error(`Máy chủ EIU tạm thời phản hồi lỗi (${pwRes.status}).`);
-    }
+  // 2. Fallback: saved AAO credentials (Mobile SecureStore / Web AsyncStorage when opted-in)
+  const creds = await loadPasswordCredentials();
+  if (creds) {
+    return authenticateWithSavedPassword(creds, startEpoch);
   }
 
   // 3. Fallback: silent native Google re-auth
-  if (current.authMethod === 'google' && ensureGoogleSigninConfigured()) {
+  if (
+    Platform.OS !== 'web' &&
+    (current.authMethod === 'google' || (await loadLastAuthMethod()) === 'google') &&
+    ensureGoogleSigninConfigured()
+  ) {
     try {
       const accessToken = await signInSilentlyForAccessToken();
       if (accessToken) {
-        return await exchangeGoogleAccessToken(accessToken);
+        return await exchangeGoogleAccessToken(accessToken, startEpoch);
       }
-    } catch {
-      throw new AuthExpiredError();
+    } catch (err: unknown) {
+      if (err instanceof AuthExpiredError) {
+        throw err;
+      }
+      if (
+        !(err instanceof GoogleAudienceRejectedError) &&
+        !(err instanceof GoogleNotConfiguredError) &&
+        !(err instanceof GoogleCancelledError)
+      ) {
+        throw err;
+      }
     }
   }
 
+  if (startEpoch === getAuthEpoch()) {
+    await clearAuthSession();
+  }
   throw new AuthExpiredError();
+}
+
+async function renewSessionSingleFlight(expiredAccessToken: string): Promise<AuthSession> {
+  const latest = await loadAuthSession();
+  if (!latest) {
+    throw new AuthExpiredError('Chưa đăng nhập tài khoản EIU.');
+  }
+  if (latest.accessToken !== expiredAccessToken) {
+    return latest;
+  }
+  if (inFlightRenew) {
+    return inFlightRenew;
+  }
+  const startEpoch = getAuthEpoch();
+  const promise = renewSessionInternal(latest, startEpoch).finally(() => {
+    if (inFlightRenew === promise) {
+      inFlightRenew = null;
+    }
+  });
+  inFlightRenew = promise;
+  return promise;
+}
+
+export async function restoreOrAutoLoginSession(): Promise<{
+  session: AuthSession | null;
+  prefillUsername: string;
+}> {
+  const startEpoch = getAuthEpoch();
+  const stored = await loadAuthSession();
+  if (stored) {
+    return { session: stored, prefillUsername: stored.studentId };
+  }
+
+  const creds = await loadPasswordCredentials();
+  if (creds) {
+    try {
+      const session = await authenticateWithSavedPassword(creds, startEpoch);
+      return { session, prefillUsername: creds.username };
+    } catch {
+      return { session: null, prefillUsername: creds.username };
+    }
+  }
+
+  if (
+    Platform.OS !== 'web' &&
+    (await loadLastAuthMethod()) === 'google' &&
+    ensureGoogleSigninConfigured()
+  ) {
+    try {
+      const accessToken = await signInSilentlyForAccessToken();
+      if (accessToken) {
+        const session = await exchangeGoogleAccessToken(accessToken, startEpoch);
+        return { session, prefillUsername: session.studentId };
+      }
+    } catch {
+      return { session: null, prefillUsername: '' };
+    }
+  }
+
+  return { session: null, prefillUsername: '' };
 }
 
 export async function authenticatedPost<T>(
   apiPath: string,
   body: unknown,
 ): Promise<EiuApiEnvelope<T>> {
+  const startEpoch = getAuthEpoch();
   let session = await loadAuthSession();
   if (!session) {
     throw new AuthExpiredError('Chưa đăng nhập tài khoản EIU.');
@@ -273,10 +415,12 @@ export async function authenticatedPost<T>(
 
   let response = await send(session);
   if (isTokenExpiredPayload(response.status, response.json)) {
-    session = await renewSession(session);
+    session = await renewSessionSingleFlight(session.accessToken);
     response = await send(session);
     if (isTokenExpiredPayload(response.status, response.json)) {
-      await clearAuthSession();
+      if (startEpoch === getAuthEpoch()) {
+        await clearAuthSession();
+      }
       throw new AuthExpiredError();
     }
   }

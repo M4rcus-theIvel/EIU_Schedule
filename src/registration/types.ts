@@ -87,6 +87,7 @@ export type ReconciledCourseStatus =
   | 'passed'
   | 'waived'
   | 'in_progress'
+  | 'waiting_grade'
   | 'failed_retake'
   | 'eligible_open'
   | 'eligible_closed'
@@ -118,6 +119,7 @@ export interface ReconciledCourse {
   openSectionCount: number;
   availableSeatSectionCount: number;
   isSequenceComplete?: boolean;
+  isBlockCompleted: boolean;
   manualOverride?: CourseManualOverride;
 }
 
@@ -126,6 +128,7 @@ export interface ReconciledBlockSummary {
   courses: ReconciledCourse[];
   earnedCredits: number;
   inProgressCredits: number;
+  waitingGradeCredits: number;
   targetCredits: number;
   isCompleted: boolean;
   missingSubGroups: string[];
@@ -159,6 +162,7 @@ export interface ReconciledAudit {
   allCourses: ReconciledCourse[];
   totalEarnedCredits: number;
   totalInProgressCredits: number;
+  totalWaitingGradeCredits: number;
   totalWaivedCredits: number;
   totalRequiredCredits: number;
   transcript: TranscriptSummary;
@@ -382,6 +386,7 @@ export interface SchedulerPreferences {
   shiftPreference: ShiftPreference;
   onlyAvailableSeats: boolean;
   prioritizeUnlocks: boolean;
+  includeCompletedGroupCourses?: boolean;
   preferredLecturers: string[];
   avoidedLecturers: string[];
   busySlots: TimeSlotCell[];
@@ -427,4 +432,5 @@ export interface RegistrationUserState {
   draftPlans: DraftSchedulePlan[];
   activeDraftId: string | null;
   watchlist: WatchedSectionItem[];
+  dismissedCoursesBySemester?: Record<string, string[]>;
 }

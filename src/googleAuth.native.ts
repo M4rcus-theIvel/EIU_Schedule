@@ -88,9 +88,23 @@ export async function signInInteractiveForAccessToken(): Promise<string> {
 
 export async function signInSilentlyForAccessToken(): Promise<string | null> {
   if (!ensureGoogleSigninConfigured()) return null;
-  await GoogleSignin.signInSilently();
-  const tokens = await GoogleSignin.getTokens();
-  return tokens.accessToken || null;
+  try {
+    await GoogleSignin.signInSilently();
+    const tokens = await GoogleSignin.getTokens();
+    return tokens.accessToken || null;
+  } catch (err: unknown) {
+    const maybeCode = (err as { code?: string })?.code;
+    const maybeMessage = err instanceof Error ? err.message.toLowerCase() : '';
+    if (
+      maybeCode === statusCodes.SIGN_IN_REQUIRED ||
+      maybeMessage.includes('no saved credential') ||
+      maybeMessage.includes('sign_in_required') ||
+      maybeMessage.includes('sign in required')
+    ) {
+      return null;
+    }
+    throw err;
+  }
 }
 
 export async function signOutGoogleSafely(): Promise<void> {

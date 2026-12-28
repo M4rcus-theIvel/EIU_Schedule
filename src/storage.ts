@@ -31,6 +31,7 @@ const KEY_MORNING_TIME = 'eiu_morning_time';
 const KEY_AUTH_EXPIRED_NOTIFIED = 'eiu_auth_expired_notified';
 const KEY_THEME_PREF = 'eiu_theme_preference';
 const KEY_CHANGE_HISTORY = 'eiu_change_history';
+const KEY_LAST_AUTH_METHOD = 'eiu_last_auth_method';
 
 let historyWriteChain: Promise<void> = Promise.resolve();
 
@@ -143,15 +144,10 @@ export async function clearAuthSession(): Promise<void> {
 }
 
 export async function savePasswordCredentials(creds: SavedCredentials): Promise<void> {
-  if (isWebPlatform()) {
-    // Never persist plaintext AAO passwords in browser storage; Web renews via refreshToken
-    return;
-  }
   await setSecureItem(KEY_SAVED_CREDS, JSON.stringify(creds));
 }
 
 export async function loadPasswordCredentials(): Promise<SavedCredentials | null> {
-  if (isWebPlatform()) return null;
   try {
     const raw = await getSecureItem(KEY_SAVED_CREDS);
     if (!raw) return null;
@@ -164,8 +160,28 @@ export async function loadPasswordCredentials(): Promise<SavedCredentials | null
 }
 
 export async function wipeSavedPassword(): Promise<void> {
-  if (isWebPlatform()) return;
   await deleteSecureItem(KEY_SAVED_CREDS);
+}
+
+export async function saveLastAuthMethod(method: 'password' | 'google' | null): Promise<void> {
+  try {
+    if (method === null) {
+      await AsyncStorage.removeItem(KEY_LAST_AUTH_METHOD);
+    } else {
+      await AsyncStorage.setItem(KEY_LAST_AUTH_METHOD, method);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export async function loadLastAuthMethod(): Promise<'password' | 'google' | null> {
+  try {
+    const val = await AsyncStorage.getItem(KEY_LAST_AUTH_METHOD);
+    return val === 'password' || val === 'google' ? val : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function saveCachedTimetable(cache: CachedTimetable): Promise<void> {

@@ -17,6 +17,73 @@ function slotKey(dayOfWeek: number, period: number): string {
   return `${dayOfWeek}:${period}`;
 }
 
+export function deriveCanonicalSemesterKey(
+  offeringsSemesterCode?: number | null,
+  offeringsSemesterName?: string | null,
+  fallbackTimetableSemesterCode?: number | null,
+): string {
+  if (
+    typeof offeringsSemesterCode === 'number' &&
+    Number.isInteger(offeringsSemesterCode) &&
+    offeringsSemesterCode > 0
+  ) {
+    return String(offeringsSemesterCode);
+  }
+  const name = (offeringsSemesterName ?? '').trim();
+  if (name) {
+    const matchTerm = /(?:học\s*kỳ|hk)\s*(\d|hè|he)(?=$|\s|[-–/,]).*?(20\d{2})\s*[-–/]\s*20\d{2}/i.exec(name);
+    if (matchTerm) {
+      const termRaw = matchTerm[1].toLowerCase();
+      const termDigit = termRaw === 'hè' || termRaw === 'he' ? '3' : termRaw;
+      return `${matchTerm[2]}${termDigit}`;
+    }
+    const fiveDigit = /\b(20\d{3})\b/.exec(name);
+    if (fiveDigit) {
+      return fiveDigit[1];
+    }
+    // Preserve distinct named terms (e.g. summer/special terms) before falling back to timetable code
+    return name.toLowerCase().replace(/\s+/g, '_');
+  }
+  if (
+    typeof fallbackTimetableSemesterCode === 'number' &&
+    Number.isInteger(fallbackTimetableSemesterCode) &&
+    fallbackTimetableSemesterCode > 0
+  ) {
+    return String(fallbackTimetableSemesterCode);
+  }
+  return 'default_term';
+}
+
+export function isAuditCourseSuggestible(
+  course: ReconciledCourse,
+  opts?: {
+    includeCompletedGroupCourses?: boolean;
+    dismissedSet?: ReadonlySet<string>;
+    pinnedSet?: ReadonlySet<string>;
+  },
+): boolean {
+  if (
+    course.status === 'passed' ||
+    course.status === 'waived' ||
+    course.status === 'in_progress' ||
+    course.status === 'waiting_grade'
+  ) {
+    return false;
+  }
+  const code = normalizeCourseCode(course.row.code);
+  if (opts?.dismissedSet?.has(code)) {
+    return false;
+  }
+  if (course.blockedReasons.length > 0) {
+    return false;
+  }
+  const inCompletedGroup = course.isBlockCompleted || course.status === 'elective_completed_excess';
+  if (inCompletedGroup && !opts?.includeCompletedGroupCourses && !opts?.pinnedSet?.has(code)) {
+    return false;
+  }
+  return true;
+}
+
 export function sectionHitsAnyBusySlot(
   section: OpenCourseSection,
   busySet: Set<string>,
@@ -53,6 +120,8 @@ export function findSectionsFittingTimeFilter(params: {
   existingSections?: OpenCourseSection[];
   audit?: ReconciledAudit | null;
   onlyAuditRemaining?: boolean;
+  includeCompletedGroupCourses?: boolean;
+  dismissedCourseCodes?: string[];
   onlyAvailableSeats?: boolean;
   lecturerQuery?: string;
 }): OpenCourseSection[] {
@@ -63,11 +132,14 @@ export function findSectionsFittingTimeFilter(params: {
     existingSections = [],
     audit,
     onlyAuditRemaining = false,
+    includeCompletedGroupCourses = false,
+    dismissedCourseCodes = [],
     onlyAvailableSeats = false,
     lecturerQuery = '',
   } = params;
 
   const allowedSet = new Set(selectedSlots.map((c) => slotKey(c.dayOfWeek, c.period)));
+  const dismissedSet = new Set(dismissedCourseCodes.map((c) => normalizeCourseCode(c)).filter(Boolean));
   const q = lecturerQuery.trim().toLowerCase();
 
   const auditStatusByCode = new Map<string, ReconciledCourse>();
@@ -78,6 +150,8 @@ export function findSectionsFittingTimeFilter(params: {
   }
 
   return openSections.filter((sec) => {
+    const normCode = normalizeCourseCode(sec.normalizedCode);
+    if (dismissedSet.has(normCode)) return false;
     if (onlyAvailableSeats && sec.remainingSeats !== null && sec.remainingSeats <= 0) {
       return false;
     }
@@ -89,9 +163,14 @@ export function findSectionsFittingTimeFilter(params: {
       if (!hitLecturer && !hitCourse) return false;
     }
     if (onlyAuditRemaining && audit) {
-      const rec = auditStatusByCode.get(normalizeCourseCode(sec.normalizedCode));
+      const rec = auditStatusByCode.get(normCode);
       if (!rec) return false;
-      if (rec.status !== 'eligible_open' && rec.status !== 'failed_retake') {
+      if (
+        !isAuditCourseSuggestible(rec, {
+          includeCompletedGroupCourses,
+          dismissedSet,
+        })
+      ) {
         return false;
       }
     }
@@ -141,10 +220,15 @@ function computeScheduleMetrics(
   for (const sec of chosen) {
     const rec = courseMeta.get(normalizeCourseCode(sec.normalizedCode));
     if (rec) {
-      if (rec.status === 'failed_retake') priorityBonus += 25;
-      else if (rec.blockKind === 'mandatory') priorityBonus += 12;
-      if (prefs.prioritizeUnlocks) {
-        unlockBonus += rec.row.transitiveUnlockCount * 6;
+      const inCompletedGroup = rec.isBlockCompleted || rec.status === 'elective_completed_excess';
+      if (inCompletedGroup) {
+        priorityBonus -= 18;
+      } else {
+        if (rec.status === 'failed_retake') priorityBonus += 25;
+        else if (rec.blockKind === 'mandatory') priorityBonus += 12;
+        if (prefs.prioritizeUnlocks) {
+          unlockBonus += rec.row.transitiveUnlockCount * 6;
+        }
       }
     }
 
@@ -249,6 +333,7 @@ export function generateRecommendedSchedules(params: {
   audit: ReconciledAudit | null;
   openSections: OpenCourseSection[];
   preferences: SchedulerPreferences;
+  dismissedCourseCodes?: string[];
   maxResults?: number;
   maxNodes?: number;
   maxTimeMs?: number;
@@ -257,6 +342,7 @@ export function generateRecommendedSchedules(params: {
     audit,
     openSections,
     preferences,
+    dismissedCourseCodes = [],
     maxResults = 5,
     maxNodes = 4000,
     maxTimeMs = 150,
@@ -264,7 +350,11 @@ export function generateRecommendedSchedules(params: {
 
   const busySet = new Set(preferences.busySlots.map((c) => slotKey(c.dayOfWeek, c.period)));
   const pinnedSet = new Set(preferences.pinnedCourseCodes.map((c) => normalizeCourseCode(c)).filter(Boolean));
-  const excludedSet = new Set(preferences.excludedCourseCodes.map((c) => normalizeCourseCode(c)).filter(Boolean));
+  const excludedSet = new Set(
+    [...preferences.excludedCourseCodes, ...dismissedCourseCodes]
+      .map((c) => normalizeCourseCode(c))
+      .filter(Boolean),
+  );
   const avoidLects = preferences.avoidedLecturers.map((s) => s.trim().toLowerCase()).filter(Boolean);
 
   const courseMeta = new Map<string, ReconciledCourse>();
@@ -290,7 +380,15 @@ export function generateRecommendedSchedules(params: {
     if (!pinnedSet.has(code) && audit) {
       const rec = courseMeta.get(code);
       if (!rec) continue;
-      if (rec.status !== 'eligible_open' && rec.status !== 'failed_retake') continue;
+      if (
+        !isAuditCourseSuggestible(rec, {
+          includeCompletedGroupCourses: preferences.includeCompletedGroupCourses === true,
+          dismissedSet: excludedSet,
+          pinnedSet,
+        })
+      ) {
+        continue;
+      }
     }
 
     const list = rawSectionsByCourse.get(code) ?? [];
@@ -298,13 +396,16 @@ export function generateRecommendedSchedules(params: {
     rawSectionsByCourse.set(code, list);
   }
 
-  // Build candidate courses ordered: pinned first -> retake -> mandatory -> unlock count
+  // Build candidate courses ordered: pinned -> uncompleted group -> retake -> mandatory -> unlock count
   const candidateCodes = [...rawSectionsByCourse.keys()].sort((a, b) => {
     const aPin = pinnedSet.has(a) ? 1 : 0;
     const bPin = pinnedSet.has(b) ? 1 : 0;
     if (aPin !== bPin) return bPin - aPin;
     const ra = courseMeta.get(a);
     const rb = courseMeta.get(b);
+    const aOpenGroup = ra && (ra.isBlockCompleted || ra.status === 'elective_completed_excess') ? 0 : 1;
+    const bOpenGroup = rb && (rb.isBlockCompleted || rb.status === 'elective_completed_excess') ? 0 : 1;
+    if (aOpenGroup !== bOpenGroup) return bOpenGroup - aOpenGroup;
     const aRetake = ra?.status === 'failed_retake' ? 1 : 0;
     const bRetake = rb?.status === 'failed_retake' ? 1 : 0;
     if (aRetake !== bRetake) return bRetake - aRetake;
