@@ -1,11 +1,16 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { joinByteSafeChunks, splitIntoByteSafeChunks } from './secureChunking.ts';
+import { mergeChangeHistory } from './timetableLogic.ts';
 import type {
   AuthSession,
   CachedTimetable,
+  ChangeHistoryRecord,
   MorningTimeConfig,
   SavedCredentials,
+  StoredTimetableChange,
+  ThemePreference,
+  TimetableChange,
 } from './types.ts';
 
 const SECURE_OPTIONS: SecureStore.SecureStoreOptions = {
@@ -17,6 +22,19 @@ const KEY_SAVED_CREDS = 'eiu_saved_credentials';
 const KEY_CACHED_TIMETABLE = 'eiu_cached_timetable';
 const KEY_MORNING_TIME = 'eiu_morning_time';
 const KEY_AUTH_EXPIRED_NOTIFIED = 'eiu_auth_expired_notified';
+const KEY_THEME_PREF = 'eiu_theme_preference';
+const KEY_CHANGE_HISTORY = 'eiu_change_history';
+
+let historyWriteChain: Promise<void> = Promise.resolve();
+
+function enqueueHistoryMutation<T>(task: () => Promise<T>): Promise<T> {
+  const next = historyWriteChain.then(task, task);
+  historyWriteChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 export const DEFAULT_MORNING_TIME: MorningTimeConfig = { hour: 6, minute: 30 };
 
@@ -165,4 +183,71 @@ export async function setAuthExpiredNotified(notified: boolean): Promise<void> {
   } else {
     await AsyncStorage.removeItem(KEY_AUTH_EXPIRED_NOTIFIED);
   }
+}
+
+export async function loadThemePreference(): Promise<ThemePreference> {
+  try {
+    const val = await AsyncStorage.getItem(KEY_THEME_PREF);
+    if (val === 'light' || val === 'dark' || val === 'system') {
+      return val;
+    }
+    return 'system';
+  } catch {
+    return 'system';
+  }
+}
+
+export async function saveThemePreference(pref: ThemePreference): Promise<void> {
+  await AsyncStorage.setItem(KEY_THEME_PREF, pref);
+}
+
+async function readChangeHistoryInternal(studentId: string): Promise<StoredTimetableChange[]> {
+  try {
+    const raw = await AsyncStorage.getItem(KEY_CHANGE_HISTORY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as Partial<ChangeHistoryRecord>;
+    if (!parsed || parsed.studentId !== studentId || !Array.isArray(parsed.items)) {
+      return [];
+    }
+    return parsed.items;
+  } catch {
+    return [];
+  }
+}
+
+export async function loadChangeHistory(studentId: string): Promise<StoredTimetableChange[]> {
+  return readChangeHistoryInternal(studentId);
+}
+
+export function appendChangeHistory(
+  studentId: string,
+  changes: TimetableChange[],
+  detectedAtIso: string,
+): Promise<StoredTimetableChange[]> {
+  return enqueueHistoryMutation(async () => {
+    if (changes.length === 0) return [];
+    const existing = await readChangeHistoryInternal(studentId);
+    const { merged, added } = mergeChangeHistory(existing, changes, detectedAtIso, 50);
+    if (added.length > 0) {
+      const record: ChangeHistoryRecord = { studentId, items: merged };
+      await AsyncStorage.setItem(KEY_CHANGE_HISTORY, JSON.stringify(record));
+    }
+    return added;
+  });
+}
+
+export function markAllChangesRead(studentId: string): Promise<StoredTimetableChange[]> {
+  return enqueueHistoryMutation(async () => {
+    const existing = await readChangeHistoryInternal(studentId);
+    const updated = existing.map((item) => (item.read ? item : { ...item, read: true }));
+    const record: ChangeHistoryRecord = { studentId, items: updated };
+    await AsyncStorage.setItem(KEY_CHANGE_HISTORY, JSON.stringify(record));
+    return updated;
+  });
+}
+
+export function clearChangeHistory(): Promise<void> {
+  return enqueueHistoryMutation(async () => {
+    await AsyncStorage.removeItem(KEY_CHANGE_HISTORY);
+  });
 }

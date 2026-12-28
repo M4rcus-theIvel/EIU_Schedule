@@ -15,6 +15,8 @@ import {
   formatNetworkFetchError,
   generateUaHeader,
   getWeekDatesFromYmd,
+  groupSessionsByWeekDates,
+  mergeChangeHistory,
   normalizeOnlineLink,
   normalizeTimetableResponse,
   parseAuthSessionFromLoginPayload,
@@ -22,6 +24,7 @@ import {
   parseEiuDateToYmd,
   resolveEffectiveIdpc,
   selectActiveSemester,
+  summarizeChangeAlerts,
 } from '../src/timetableLogic.ts';
 import type { ClassSession, EiuTimetableData } from '../src/types.ts';
 
@@ -241,7 +244,7 @@ test('diffTimetableChanges ignores initial sync and catches all 4 change types +
   ]);
 });
 
-test('buildMorningSummaries skips past times and cancelled-only days', () => {
+test('buildMorningSummaries skips past times and cancelled-only days without emojis', () => {
   const now = new Date(2026, 11, 28, 7, 0, 0); // 2026-12-28 07:00 local (after 06:30)
   const sessions = [
     makeSession({ sessionId: 'a', date: '2026-12-28' }), // trigger 06:30 already passed
@@ -251,9 +254,121 @@ test('buildMorningSummaries skips past times and cancelled-only days', () => {
   const plans = buildMorningSummaries(sessions, now, 6, 30, 28);
   assert.equal(plans.length, 1);
   assert.equal(plans[0].date, '2026-12-30');
-  assert.match(plans[0].title, /1 môn học/);
-  assert.match(plans[0].title, /dạy bù/i);
+  assert.equal(plans[0].title, 'Hôm nay có 1 môn học (có dạy bù)');
   assert.match(plans[0].body, /FIN 239/);
+});
+
+test('diffTimetableChanges catches all 8 change types, normalizes optional fields, and avoids false reschedules', () => {
+  const prev = [
+    // Unchanged session except note undefined vs '' -> must NOT trigger diff
+    makeSession({ sessionId: 'same', date: '2026-12-28', note: undefined }),
+    // Details-only change (lecturer + note + onlineLink)
+    makeSession({ sessionId: 'det', date: '2026-12-28', lecturer: 'Old GV', note: '', onlineLink: '' }),
+    // Campus + period + room + lecturer simultaneous change -> type room_or_time_changed, ALL diffs kept
+    makeSession({ sessionId: 'combo', date: '2026-12-29', room: '101.B03', campus: 'CS1', startPeriod: 1, periodCount: 4, lecturer: 'GV A' }),
+    // Cross-day reschedule within same ISO week (tkb:777 moves Tue 2026-12-29 -> Thu 2026-12-31)
+    makeSession({ sessionId: 'tkb:777|2026-12-29|1', courseGroupKey: 'move1|01|', date: '2026-12-29', dayOfWeek: 3, room: '201.B08' }),
+    // Dropped regular class in same week as a brand new makeup session -> must NOT pair as rescheduled
+    makeSession({ sessionId: 'tkb:888|2026-12-30|1', courseGroupKey: 'shared|01|', date: '2026-12-30', dayOfWeek: 4, isMakeup: false }),
+    // Cancelled session in same week must NOT pair into Pass 3 reschedule
+    makeSession({ sessionId: 'tkb:999|2026-12-30|5', courseGroupKey: 'canc|01|', date: '2026-12-30', dayOfWeek: 4, isCancelled: true }),
+    // Removed active session
+    makeSession({ sessionId: 'gone', courseGroupKey: 'gone|01|', date: '2027-01-05', subjectCode: 'FIN 101' }),
+  ];
+
+  const next = [
+    makeSession({ sessionId: 'same', date: '2026-12-28', note: '   ' }),
+    makeSession({ sessionId: 'det', date: '2026-12-28', lecturer: 'TS. Nguyễn Minh', note: 'Mang laptop', onlineLink: 'https://meet.google.com/abc' }),
+    makeSession({ sessionId: 'combo', date: '2026-12-29', room: '204.B08', campus: 'CS2', startPeriod: 5, periodCount: 4, lecturer: 'GV B' }),
+    makeSession({ sessionId: 'tkb:777|2026-12-31|5', courseGroupKey: 'move1|01|', date: '2026-12-31', dayOfWeek: 5, startPeriod: 5, startTime: '09:30', endTime: '11:30', room: '305.B08' }),
+    makeSession({ sessionId: 'tkb:889|2027-01-01|1', courseGroupKey: 'shared|01|', date: '2027-01-01', dayOfWeek: 6, isMakeup: true }),
+    makeSession({ sessionId: 'tkb:999|2027-01-02|5', courseGroupKey: 'canc|01|', date: '2027-01-02', dayOfWeek: 7, isMakeup: false }),
+    // Regular non-makeup session added
+    makeSession({ sessionId: 'brand-new', courseGroupKey: 'new|01|', date: '2027-01-06', subjectCode: 'CSW 399', isMakeup: false }),
+  ];
+
+  const diffs = diffTimetableChanges(prev, next, '2026-12-28');
+  const byId = new Map(diffs.map((d) => [d.session.sessionId, d]));
+
+  assert.equal(byId.has('same'), false);
+  assert.equal(byId.get('det')?.type, 'details_changed');
+  assert.deepEqual(
+    byId.get('det')?.diffs?.map((d) => d.field),
+    ['lecturer', 'note', 'onlineLink'],
+  );
+
+  assert.equal(byId.get('combo')?.type, 'room_or_time_changed');
+  assert.deepEqual(
+    byId.get('combo')?.diffs?.map((d) => d.field),
+    ['period', 'room', 'campus', 'lecturer'],
+  );
+
+  assert.equal(byId.get('tkb:777|2026-12-31|5')?.type, 'rescheduled');
+  assert.equal(byId.get('tkb:777|2026-12-29|1'), undefined); // no double-emit removal
+
+  assert.equal(byId.get('tkb:889|2027-01-01|1')?.type, 'makeup_added');
+  assert.equal(byId.get('tkb:888|2026-12-30|1')?.type, 'session_removed');
+
+  assert.equal(byId.get('tkb:999|2027-01-02|5')?.type, 'session_added');
+  assert.equal(byId.get('tkb:999|2026-12-30|5'), undefined); // cancelled removal suppressed
+
+  assert.equal(byId.get('brand-new')?.type, 'session_added');
+  assert.equal(byId.get('gone')?.type, 'session_removed');
+});
+
+test('mergeChangeHistory dedupes identical fingerprints, permits repeated room updates, and caps at 50', () => {
+  const s1 = makeSession({ sessionId: 'r1', room: '204.B08' });
+  const change1 = diffTimetableChanges([makeSession({ sessionId: 'r1', room: '101.B03' })], [s1], '2026-12-28');
+  const first = mergeChangeHistory([], change1, '2026-12-28T07:00:00Z', 50);
+  assert.equal(first.added.length, 1);
+  assert.equal(first.merged[0].sessionId, 'r1');
+  assert.equal(first.merged[0].read, false);
+
+  // Re-submitting exact same diff is deduped
+  const dup = mergeChangeHistory(first.merged, change1, '2026-12-28T07:05:00Z', 50);
+  assert.equal(dup.added.length, 0);
+  assert.equal(dup.merged.length, 1);
+
+  // Moving room again 204.B08 -> 305.B08 IS recorded (not dropped by naive sessionId+type dedupe)
+  const change2 = diffTimetableChanges([s1], [makeSession({ sessionId: 'r1', room: '305.B08' })], '2026-12-28');
+  const second = mergeChangeHistory(first.merged, change2, '2026-12-28T08:00:00Z', 50);
+  assert.equal(second.added.length, 1);
+  assert.equal(second.merged.length, 2);
+  assert.equal(second.merged[0].diffs[0].after, '305.B08');
+
+  // Cap at 50 newest
+  const manyPrev = Array.from({ length: 55 }, (_, i) => makeSession({ sessionId: `b-${i}`, room: '101.B03' }));
+  const manyNext = Array.from({ length: 55 }, (_, i) => makeSession({ sessionId: `b-${i}`, room: '202.B03' }));
+  const manyChanges = diffTimetableChanges(manyPrev, manyNext, '2026-12-28');
+  const capped = mergeChangeHistory([], manyChanges, '2026-12-28T09:00:00Z', 50);
+  assert.equal(capped.merged.length, 50);
+});
+
+test('summarizeChangeAlerts sends individually up to 3 and batches when > 3', () => {
+  const prev = Array.from({ length: 4 }, (_, i) => makeSession({ sessionId: `s-${i}`, subjectCode: `CSE ${200 + i}`, room: '101.B03' }));
+  const next = Array.from({ length: 4 }, (_, i) => makeSession({ sessionId: `s-${i}`, subjectCode: `CSE ${200 + i}`, room: '202.B03' }));
+  const four = diffTimetableChanges(prev, next, '2026-12-28');
+  assert.equal(summarizeChangeAlerts(four.slice(0, 3)).length, 3);
+  const batched = summarizeChangeAlerts(four);
+  assert.equal(batched.length, 1);
+  assert.equal(batched[0].title, 'Phát hiện 4 thay đổi lịch học');
+  assert.match(batched[0].body, /\(\+2 thay đổi khác\)/);
+});
+
+test('groupSessionsByWeekDates returns 7 sorted Mon-Sun groups', () => {
+  const week = getWeekDatesFromYmd('2026-12-28');
+  const sessions = [
+    makeSession({ sessionId: 'late', date: '2026-12-28', startPeriod: 5, startTime: '09:30' }),
+    makeSession({ sessionId: 'early', date: '2026-12-28', startPeriod: 1, startTime: '07:30' }),
+    makeSession({ sessionId: 'wed', date: '2026-12-30', startPeriod: 1 }),
+  ];
+  const groups = groupSessionsByWeekDates(sessions, week);
+  assert.equal(groups.length, 7);
+  assert.equal(groups[0].dayLabel, 'Thứ 2');
+  assert.deepEqual(groups[0].sessions.map((s) => s.sessionId), ['early', 'late']);
+  assert.equal(groups[1].sessions.length, 0);
+  assert.equal(groups[2].sessions.length, 1);
+  assert.equal(groups[6].dayLabel, 'Chủ Nhật');
 });
 
 const EXPECTED_R46_SHA256 =

@@ -1,17 +1,17 @@
 # Graph Report - MOODLE  (2026-12-28)
 
 ## Corpus Check
-- 19 files · ~13,977 words
+- 26 files · ~22,518 words
 - Verdict: corpus is large enough that graph structure adds value.
-- Unclassified: 2 file(s) not represented in the graph (top: .example 1, (none) 1)
+- Unclassified: 3 file(s) not represented in the graph (top: (none) 2, .example 1)
 
 ## Summary
-- 266 nodes · 563 edges · 11 communities (10 shown, 1 thin omitted)
+- 343 nodes · 817 edges · 12 communities (11 shown, 1 thin omitted)
 - Extraction: 100% EXTRACTED · 0% INFERRED · 0% AMBIGUOUS · INFERRED: 1 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `38e7355e`
+- Built from commit: `ccffcbc4`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -27,51 +27,52 @@
 - app.config.js
 - with
 - withIosFreeSideload.js
+- ChangeHistoryModal.tsx
 
 ## God Nodes (most connected - your core abstractions)
-1. `App()` - 26 edges
-2. `renewSession()` - 12 edges
-3. `run()` - 12 edges
-4. `normalizeTimetableResponse()` - 11 edges
-5. `formatDateInHoChiMinh()` - 10 edges
-6. `exchangeGoogleAccessToken()` - 9 edges
-7. `loginWithPassword()` - 9 edges
-8. `fetchCurrentTimetable()` - 9 edges
-9. `logoutAndCleanup()` - 9 edges
-10. `loadAuthSession()` - 9 edges
+1. `App()` - 46 edges
+2. `run()` - 14 edges
+3. `renewSession()` - 12 edges
+4. `formatDateInHoChiMinh()` - 12 edges
+5. `formatShortDm()` - 12 edges
+6. `normalizeTimetableResponse()` - 11 edges
+7. `diffTimetableChanges()` - 11 edges
+8. `react-native` - 10 edges
+9. `ChangeHistoryModal()` - 10 edges
+10. `logoutAndCleanup()` - 10 edges
 
 ## Surprising Connections (you probably didn't know these)
-- `handleLogout()` --calls--> `logoutAndCleanup()`  [EXTRACTED]
-  App.tsx → src/notificationsAndSync.ts
+- `App()` --calls--> `ChangeHistoryModal()`  [EXTRACTED]
+  App.tsx → src/components/ChangeHistoryModal.tsx
+- `App()` --calls--> `ClassCard()`  [EXTRACTED]
+  App.tsx → src/components/ClassCard.tsx
+- `App()` --calls--> `GlassSurface()`  [EXTRACTED]
+  App.tsx → src/components/LiquidGlass.tsx
+- `App()` --calls--> `loadAuthSession()`  [EXTRACTED]
+  App.tsx → src/storage.ts
 - `App()` --calls--> `addDaysYmd()`  [EXTRACTED]
   App.tsx → src/timetableLogic.ts
-- `App()` --calls--> `getDayOfWeekFromYmd()`  [EXTRACTED]
-  App.tsx → src/timetableLogic.ts
-- `App()` --calls--> `getWeekDatesFromYmd()`  [EXTRACTED]
-  App.tsx → src/timetableLogic.ts
-- `handleGoogleLogin()` --calls--> `isGoogleSignInConfigured()`  [EXTRACTED]
-  App.tsx → src/eiuApi.ts
 
 ## Import Cycles
 - None detected.
 
-## Communities (11 total, 1 thin omitted)
+## Communities (12 total, 1 thin omitted)
 
 ### Community 0 - "package.json"
-Cohesion: 0.07
-Nodes (38): dependencies, expo@~54.0.0, expo-background-task@~1.0.10, expo-notifications@~0.32.17, expo-secure-store@~15.0.8, expo-status-bar@~3.0.9, expo-task-manager@~14.0.9, react@19.1.0 (+30 more)
+Cohesion: 0.06
+Nodes (42): dependencies, expo@~54.0.0, expo-background-task@~1.0.10, expo-blur@~15.0.8, expo-linear-gradient@~15.0.8, expo-notifications@~0.32.17, expo-secure-store@~15.0.8, expo-status-bar@~3.0.9 (+34 more)
 
 ### Community 1 - "App.tsx"
-Cohesion: 0.11
-Nodes (42): App(), handleGoogleLogin(), handleLogout(), handlePasswordLogin(), handleTestNotification(), handleUpdateMorningTime(), ClassCard(), formatSyncedAt() (+34 more)
+Cohesion: 0.08
+Nodes (55): App(), handleClearChanges(), handleGoogleLogin(), handlePasswordLogin(), handleQuickToggleTheme(), handleSetTheme(), handleTestNotification(), handleUpdateMorningTime() (+47 more)
 
 ### Community 2 - "eiuApi.ts"
-Cohesion: 0.12
-Nodes (31): authenticatedPost(), send(), AuthExpiredError, EIU_BASE_URL, encodeFormBody(), ensureGoogleSigninConfigured(), exchangeGoogleAccessToken(), GOOGLE_IOS_CLIENT_ID (+23 more)
+Cohesion: 0.10
+Nodes (35): handleLogout(), authenticatedPost(), send(), AuthExpiredError, EIU_BASE_URL, EIU_FORGET_PASS_URL, encodeFormBody(), ensureGoogleSigninConfigured() (+27 more)
 
 ### Community 3 - "timetableLogic.ts"
-Cohesion: 0.07
-Nodes (40): FetchedTimetableResult, addDaysYmd(), assertValidEiuEnvelope(), AUTH_SESSION_SCHEMA_VERSION, fallbackPeriodTime(), firstNonEmpty(), generateUaHeader(), getDayOfWeekFromYmd() (+32 more)
+Cohesion: 0.08
+Nodes (44): ChangeHistoryModal(), formatDetectedTime(), addDaysYmd(), assertValidEiuEnvelope(), AUTH_SESSION_SCHEMA_VERSION, buildChangeFingerprint(), buildChangeNotification(), buildMorningSummaries() (+36 more)
 
 ### Community 4 - "tsconfig.json"
 Cohesion: 0.12
@@ -86,8 +87,8 @@ Nodes (8): applyManifestNetworkSecurityConfig(), CERT_SOURCE_PATH, fs, NETWORK_S
 }, withEiuTlsTrust(), writeAndroidTlsResources()
 
 ### Community 6 - "storage.ts"
-Cohesion: 0.20
-Nodes (13): base64ToBytes(), bytesToBase64(), encodeBytesBase64(), joinByteSafeChunks(), splitIntoByteSafeChunks(), clearCachedTimetable(), DEFAULT_MORNING_TIME, getSecureItem() (+5 more)
+Cohesion: 0.08
+Nodes (35): handleMarkAllChangesRead(), base64ToBytes(), bytesToBase64(), encodeBytesBase64(), joinByteSafeChunks(), splitIntoByteSafeChunks(), appendChangeHistory(), DEFAULT_MORNING_TIME (+27 more)
 
 ### Community 7 - "Bước 2 — Cài `.ipa` từ Windows lên iPhone bằng Apple ID miễn phí (\$0)"
 Cohesion: 0.12
@@ -105,25 +106,29 @@ Nodes (5): injectUnsignedPodfilePostInstall(), stripUnsupportedFreeEntitlements(
   CodeGenerator,
 }, withIosFreeSideload()
 
+### Community 11 - "ChangeHistoryModal.tsx"
+Cohesion: 0.15
+Nodes (23): react, react-native, ChangeHistoryModalProps, getChangeMeta(), pad2(), styles, ClassCard(), ClassCardProps (+15 more)
+
 ## Knowledge Gaps
 - **1 isolated node(s):** `expo/tsconfig.base`
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 87 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 98 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **1 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `expo` connect `package.json` to `App.tsx`, `withIosFreeSideload.js`, `withEiuTlsTrust.js`?**
-  _High betweenness centrality (0.034) - this node is a cross-community bridge._
+- **Why does `App()` connect `App.tsx` to `ChangeHistoryModal.tsx`, `eiuApi.ts`, `timetableLogic.ts`, `storage.ts`?**
+  _High betweenness centrality (0.037) - this node is a cross-community bridge._
 - **What connects `expo/tsconfig.base` to the rest of the system?**
   _1 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `package.json` be split into smaller, more focused modules?**
-  _Cohesion score 0.06882591093117409 - nodes in this community are weakly interconnected._
-- **Why does `react-native` connect `package.json` to `App.tsx`, `eiuApi.ts`?**
+  _Cohesion score 0.06201550387596899 - nodes in this community are weakly interconnected._
+- **Why does `react-native` connect `ChangeHistoryModal.tsx` to `package.json`, `App.tsx`, `eiuApi.ts`?**
   _High betweenness centrality (0.028) - this node is a cross-community bridge._
 - **Should `App.tsx` be split into smaller, more focused modules?**
-  _Cohesion score 0.10909090909090909 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.07948568088836938 - nodes in this community are weakly interconnected._
+- **Why does `expo` connect `package.json` to `App.tsx`, `withIosFreeSideload.js`, `withEiuTlsTrust.js`?**
+  _High betweenness centrality (0.026) - this node is a cross-community bridge._
 - **Should `eiuApi.ts` be split into smaller, more focused modules?**
-  _Cohesion score 0.11904761904761904 - nodes in this community are weakly interconnected._
-- **Should `timetableLogic.ts` be split into smaller, more focused modules?**
-  _Cohesion score 0.0746606334841629 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.10384615384615385 - nodes in this community are weakly interconnected._

@@ -11,7 +11,10 @@ import type {
   EiuTimetableData,
   MorningSummaryPlan,
   ParsedClassLocation,
+  StoredTimetableChange,
   TimetableChange,
+  TimetableFieldDiff,
+  WeekDayGroup,
 } from './types.ts';
 
 export const AUTH_SESSION_SCHEMA_VERSION = 2;
@@ -465,12 +468,141 @@ export function getClassesForDate(sessions: ClassSession[], dateYmd: string): Cl
   return sessions.filter((s) => s.date === dateYmd);
 }
 
+function norm(val: string | null | undefined): string {
+  return (val ?? '').trim();
+}
+
+function formatPeriodSpan(session: Pick<ClassSession, 'startPeriod' | 'periodCount'>): string {
+  const end = session.startPeriod + session.periodCount - 1;
+  return session.periodCount <= 1 ? `Tiết ${session.startPeriod}` : `Tiết ${session.startPeriod}–${end}`;
+}
+
+function formatSubjectLabel(session: Pick<ClassSession, 'subjectCode' | 'subjectName'>): string {
+  return session.subjectCode ? `${session.subjectName} (${session.subjectCode})` : session.subjectName;
+}
+
+function describeRoomCompact(session: Pick<ClassSession, 'room' | 'campus'>): string {
+  return norm(session.room) || parseClassLocation(session.room, session.campus).headline;
+}
+
+function extractTkbBaseKey(sessionId: string): string {
+  if (!sessionId.startsWith('tkb:')) return '';
+  const sepIdx = sessionId.indexOf('|');
+  return sepIdx > 0 ? sessionId.slice(0, sepIdx) : sessionId;
+}
+
+function collectSessionFieldDiffs(
+  previous: ClassSession,
+  current: ClassSession,
+): {
+  diffs: TimetableFieldDiff[];
+  hasScheduleChange: boolean;
+  hasDetailChange: boolean;
+} {
+  const diffs: TimetableFieldDiff[] = [];
+  let hasScheduleChange = false;
+  let hasDetailChange = false;
+
+  if (previous.date !== current.date) {
+    hasScheduleChange = true;
+    diffs.push({
+      field: 'date',
+      label: 'Ngày',
+      before: `${formatVietnameseDayLabel(previous.dayOfWeek)}, ${formatShortDm(previous.date)}`,
+      after: `${formatVietnameseDayLabel(current.dayOfWeek)}, ${formatShortDm(current.date)}`,
+    });
+  }
+
+  if (previous.startTime !== current.startTime || previous.endTime !== current.endTime) {
+    hasScheduleChange = true;
+    diffs.push({
+      field: 'time',
+      label: 'Giờ học',
+      before: `${previous.startTime}–${previous.endTime}`,
+      after: `${current.startTime}–${current.endTime}`,
+    });
+  }
+
+  if (previous.startPeriod !== current.startPeriod || previous.periodCount !== current.periodCount) {
+    hasScheduleChange = true;
+    diffs.push({
+      field: 'period',
+      label: 'Tiết học',
+      before: formatPeriodSpan(previous),
+      after: formatPeriodSpan(current),
+    });
+  }
+
+  const prevRoom = norm(previous.room);
+  const currRoom = norm(current.room);
+  if (prevRoom !== currRoom) {
+    hasScheduleChange = true;
+    diffs.push({
+      field: 'room',
+      label: 'Phòng',
+      before: prevRoom || 'Chưa xếp',
+      after: currRoom || 'Chưa xếp',
+    });
+  }
+
+  const prevCampus = norm(previous.campus);
+  const currCampus = norm(current.campus);
+  if (prevCampus !== currCampus) {
+    hasScheduleChange = true;
+    diffs.push({
+      field: 'campus',
+      label: 'Cơ sở',
+      before: prevCampus || 'Chưa rõ',
+      after: currCampus || 'Chưa rõ',
+    });
+  }
+
+  const prevLecturer = norm(previous.lecturer);
+  const currLecturer = norm(current.lecturer);
+  if (prevLecturer !== currLecturer) {
+    hasDetailChange = true;
+    diffs.push({
+      field: 'lecturer',
+      label: 'Giảng viên',
+      before: prevLecturer || 'Đang cập nhật',
+      after: currLecturer || 'Đang cập nhật',
+    });
+  }
+
+  const prevNote = norm(previous.note);
+  const currNote = norm(current.note);
+  if (prevNote !== currNote) {
+    hasDetailChange = true;
+    diffs.push({
+      field: 'note',
+      label: 'Ghi chú',
+      before: prevNote || 'Không có',
+      after: currNote || 'Không có',
+    });
+  }
+
+  const prevLink = norm(previous.onlineLink);
+  const currLink = norm(current.onlineLink);
+  if (prevLink !== currLink) {
+    hasDetailChange = true;
+    diffs.push({
+      field: 'onlineLink',
+      label: 'Link học',
+      before: prevLink ? 'Link cũ' : 'Chưa có',
+      after: currLink ? (prevLink ? 'Đã cập nhật link mới' : 'Đã thêm link mới') : 'Đã gỡ link',
+    });
+  }
+
+  return { diffs, hasScheduleChange, hasDetailChange };
+}
+
 function buildChangeNotification(
   type: TimetableChange['type'],
   session: ClassSession,
   previous?: ClassSession,
+  diffs: TimetableFieldDiff[] = [],
 ): TimetableChange {
-  const label = session.subjectCode ? `${session.subjectName} (${session.subjectCode})` : session.subjectName;
+  const label = formatSubjectLabel(session);
   const dateDm = formatShortDm(session.date);
   const timeRange = `${session.startTime}–${session.endTime}`;
   const roomText = parseClassLocation(session.room, session.campus).headline;
@@ -480,18 +612,41 @@ function buildChangeNotification(
       type,
       session,
       previous,
-      title: `🟣 Lịch dạy bù mới (${dateDm})`,
-      body: `${label} • ${timeRange} • ${roomText}`,
+      diffs,
+      title: `Lịch dạy bù mới (${dateDm})`,
+      body: `${label} · ${timeRange} · ${roomText}`,
     };
   }
-  if (type === 'cancelled') {
-    const reason = session.cancelReason ? ` • Lý do: ${session.cancelReason}` : '';
+  if (type === 'session_added') {
     return {
       type,
       session,
       previous,
-      title: `🔴 Báo nghỉ học (${dateDm})`,
-      body: `${label} • ${timeRange}${reason}`,
+      diffs,
+      title: `Buổi học mới (${dateDm})`,
+      body: `${label} · ${timeRange} · ${roomText}`,
+    };
+  }
+  if (type === 'session_removed') {
+    return {
+      type,
+      session,
+      previous,
+      diffs,
+      title: `Đã gỡ buổi học (${dateDm})`,
+      body: `${label} · ${timeRange} · ${roomText}`,
+    };
+  }
+  if (type === 'cancelled') {
+    const cleanReason = norm(session.cancelReason);
+    const reason = cleanReason ? ` · Lý do: ${cleanReason}` : '';
+    return {
+      type,
+      session,
+      previous,
+      diffs,
+      title: `Báo nghỉ học (${dateDm})`,
+      body: `${label} · ${timeRange}${reason}`,
     };
   }
   if (type === 'uncancelled') {
@@ -499,27 +654,42 @@ function buildChangeNotification(
       type,
       session,
       previous,
-      title: `🟢 Học lại bình thường (${dateDm})`,
-      body: `${label} • ${timeRange} • ${roomText}`,
+      diffs,
+      title: `Học lại bình thường (${dateDm})`,
+      body: `${label} · ${timeRange} · ${roomText}`,
+    };
+  }
+  if (type === 'rescheduled') {
+    const summary = diffs.map((d) => `${d.label}: ${d.before} → ${d.after}`).join(' · ');
+    return {
+      type,
+      session,
+      previous,
+      diffs,
+      title: `Dời ngày học (${dateDm})`,
+      body: `${label} · ${summary}`,
+    };
+  }
+  if (type === 'details_changed') {
+    const summary = diffs.map((d) => `${d.label}: ${d.after}`).join(' · ');
+    return {
+      type,
+      session,
+      previous,
+      diffs,
+      title: `Cập nhật chi tiết (${dateDm})`,
+      body: `${label} · ${summary}`,
     };
   }
 
-  const changes: string[] = [];
-  if (previous && previous.date !== session.date) {
-    changes.push(`Ngày ${formatShortDm(previous.date)} → ${dateDm}`);
-  }
-  if (previous && (previous.startTime !== session.startTime || previous.endTime !== session.endTime)) {
-    changes.push(`Giờ ${previous.startTime}–${previous.endTime} → ${timeRange}`);
-  }
-  if (previous && previous.room !== session.room) {
-    changes.push(`Phòng ${previous.room || '—'} → ${session.room || '—'}`);
-  }
+  const summary = diffs.map((d) => `${d.label}: ${d.before} → ${d.after}`).join(' · ');
   return {
     type,
     session,
     previous,
-    title: `🔄 Đổi lịch học (${dateDm})`,
-    body: `${label} • ${changes.join(', ')}`,
+    diffs,
+    title: `Đổi lịch học (${dateDm})`,
+    body: `${label} · ${summary}`,
   };
 }
 
@@ -543,75 +713,284 @@ export function diffTimetableChanges(
   for (const s of prevUpcoming) prevById.set(s.sessionId, s);
 
   const matchedPrevIds = new Set<string>();
-  const unmatchedNext: ClassSession[] = [];
+  const matchedNextIds = new Set<string>();
   const changes: TimetableChange[] = [];
 
   const evaluatePair = (prev: ClassSession, curr: ClassSession): void => {
+    const { diffs, hasScheduleChange, hasDetailChange } = collectSessionFieldDiffs(prev, curr);
+
     if (!prev.isCancelled && curr.isCancelled) {
-      changes.push(buildChangeNotification('cancelled', curr, prev));
+      const reason = norm(curr.cancelReason);
+      const statusDiff: TimetableFieldDiff = {
+        field: 'status',
+        label: 'Trạng thái',
+        before: 'Học bình thường',
+        after: reason ? `Nghỉ học (${reason})` : 'Nghỉ học',
+      };
+      changes.push(buildChangeNotification('cancelled', curr, prev, [statusDiff, ...diffs]));
       return;
     }
+
     if (prev.isCancelled && !curr.isCancelled) {
-      changes.push(buildChangeNotification('uncancelled', curr, prev));
+      const statusDiff: TimetableFieldDiff = {
+        field: 'status',
+        label: 'Trạng thái',
+        before: 'Nghỉ học',
+        after: 'Học lại bình thường',
+      };
+      changes.push(buildChangeNotification('uncancelled', curr, prev, [statusDiff, ...diffs]));
       return;
     }
+
     if (!prev.isMakeup && curr.isMakeup && !curr.isCancelled) {
-      changes.push(buildChangeNotification('makeup_added', curr, prev));
+      const statusDiff: TimetableFieldDiff = {
+        field: 'status',
+        label: 'Trạng thái',
+        before: 'Lịch thường',
+        after: 'Dạy bù',
+      };
+      changes.push(buildChangeNotification('makeup_added', curr, prev, [statusDiff, ...diffs]));
       return;
     }
-    if (
-      !curr.isCancelled &&
-      (prev.room !== curr.room ||
-        prev.date !== curr.date ||
-        prev.startTime !== curr.startTime ||
-        prev.endTime !== curr.endTime)
-    ) {
-      changes.push(buildChangeNotification('room_or_time_changed', curr, prev));
+
+    if (curr.isCancelled) {
+      return;
+    }
+
+    if (prev.date !== curr.date) {
+      changes.push(buildChangeNotification('rescheduled', curr, prev, diffs));
+      return;
+    }
+
+    if (hasScheduleChange) {
+      changes.push(buildChangeNotification('room_or_time_changed', curr, prev, diffs));
+      return;
+    }
+
+    if (hasDetailChange) {
+      changes.push(buildChangeNotification('details_changed', curr, prev, diffs));
     }
   };
 
+  // Pass 1: exact sessionId match
   for (const curr of nextUpcoming) {
     const prev = prevById.get(curr.sessionId);
     if (prev) {
       matchedPrevIds.add(prev.sessionId);
+      matchedNextIds.add(curr.sessionId);
       evaluatePair(prev, curr);
-    } else {
-      unmatchedNext.push(curr);
     }
   }
 
-  // Secondary match: catch same-day period moves when EIU omits id_tkb
-  const unmatchedPrevByCourseDay = new Map<string, ClassSession[]>();
+  // Pass 2: same-day 1-to-1 courseGroupKey fallback (catches period shifts without id_tkb)
+  const pairOneToOne = (
+    keyFn: (s: ClassSession) => string,
+    filterFn: (s: ClassSession) => boolean,
+    skipPair?: (prev: ClassSession, curr: ClassSession) => boolean,
+  ): void => {
+    const prevBuckets = new Map<string, ClassSession[]>();
+    for (const prev of prevUpcoming) {
+      if (matchedPrevIds.has(prev.sessionId) || !filterFn(prev)) continue;
+      const key = keyFn(prev);
+      if (!key) continue;
+      const arr = prevBuckets.get(key) ?? [];
+      arr.push(prev);
+      prevBuckets.set(key, arr);
+    }
+
+    const nextBuckets = new Map<string, ClassSession[]>();
+    for (const curr of nextUpcoming) {
+      if (matchedNextIds.has(curr.sessionId) || !filterFn(curr)) continue;
+      const key = keyFn(curr);
+      if (!key) continue;
+      const arr = nextBuckets.get(key) ?? [];
+      arr.push(curr);
+      nextBuckets.set(key, arr);
+    }
+
+    for (const [key, nextList] of nextBuckets) {
+      const prevList = prevBuckets.get(key);
+      if (!prevList || prevList.length !== 1 || nextList.length !== 1) continue;
+      const prev = prevList[0];
+      const curr = nextList[0];
+      if (skipPair && skipPair(prev, curr)) continue;
+      matchedPrevIds.add(prev.sessionId);
+      matchedNextIds.add(curr.sessionId);
+      evaluatePair(prev, curr);
+    }
+  };
+
+  pairOneToOne(
+    (s) => `${s.courseGroupKey}::${s.date}`,
+    () => true,
+  );
+
+  // Pass 3: cross-day reschedules within the same ISO week (never match cancelled sessions or regular->makeup)
+  pairOneToOne(
+    (s) => {
+      const base = extractTkbBaseKey(s.sessionId);
+      return base ? `${base}::${getWeekDatesFromYmd(s.date)[0]}` : '';
+    },
+    (s) => !s.isCancelled,
+    (prev, curr) => !prev.isMakeup && curr.isMakeup,
+  );
+
+  pairOneToOne(
+    (s) => `${s.courseGroupKey}::${getWeekDatesFromYmd(s.date)[0]}`,
+    (s) => !s.isCancelled,
+    (prev, curr) => !prev.isMakeup && curr.isMakeup,
+  );
+
+  // Pass 4: remaining unmatched active sessions in next -> makeup_added or session_added
+  for (const curr of nextUpcoming) {
+    if (matchedNextIds.has(curr.sessionId) || curr.isCancelled) continue;
+    const addDiffs: TimetableFieldDiff[] = [
+      {
+        field: 'status',
+        label: 'Trạng thái',
+        before: 'Chưa có lịch',
+        after: curr.isMakeup ? 'Lịch dạy bù mới' : 'Buổi học mới',
+      },
+      {
+        field: 'time',
+        label: 'Giờ học',
+        before: '—',
+        after: `${curr.startTime}–${curr.endTime} (${formatPeriodSpan(curr)})`,
+      },
+      {
+        field: 'room',
+        label: 'Phòng',
+        before: '—',
+        after: describeRoomCompact(curr),
+      },
+    ];
+    changes.push(
+      buildChangeNotification(curr.isMakeup ? 'makeup_added' : 'session_added', curr, undefined, addDiffs),
+    );
+  }
+
+  // Pass 5: remaining unmatched active sessions in previous -> session_removed
   for (const prev of prevUpcoming) {
-    if (matchedPrevIds.has(prev.sessionId)) continue;
-    const key = `${prev.courseGroupKey}::${prev.date}`;
-    const arr = unmatchedPrevByCourseDay.get(key) ?? [];
-    arr.push(prev);
-    unmatchedPrevByCourseDay.set(key, arr);
-  }
-
-  const unmatchedNextByCourseDay = new Map<string, ClassSession[]>();
-  for (const curr of unmatchedNext) {
-    const key = `${curr.courseGroupKey}::${curr.date}`;
-    const arr = unmatchedNextByCourseDay.get(key) ?? [];
-    arr.push(curr);
-    unmatchedNextByCourseDay.set(key, arr);
-  }
-
-  for (const curr of unmatchedNext) {
-    const key = `${curr.courseGroupKey}::${curr.date}`;
-    const prevList = unmatchedPrevByCourseDay.get(key) ?? [];
-    const nextList = unmatchedNextByCourseDay.get(key) ?? [];
-    if (prevList.length === 1 && nextList.length === 1) {
-      evaluatePair(prevList[0], curr);
-      continue;
-    }
-    if (curr.isMakeup && !curr.isCancelled) {
-      changes.push(buildChangeNotification('makeup_added', curr));
-    }
+    if (matchedPrevIds.has(prev.sessionId) || prev.isCancelled) continue;
+    const removeDiffs: TimetableFieldDiff[] = [
+      {
+        field: 'status',
+        label: 'Trạng thái',
+        before: 'Đã xếp lịch',
+        after: 'Đã gỡ khỏi TKB',
+      },
+      {
+        field: 'time',
+        label: 'Giờ học',
+        before: `${prev.startTime}–${prev.endTime}`,
+        after: '—',
+      },
+      {
+        field: 'room',
+        label: 'Phòng',
+        before: describeRoomCompact(prev),
+        after: '—',
+      },
+    ];
+    changes.push(buildChangeNotification('session_removed', prev, prev, removeDiffs));
   }
 
   return changes;
+}
+
+export function buildChangeFingerprint(change: TimetableChange): string {
+  const diffSig = (change.diffs ?? [])
+    .map((d) => `${d.field}:${d.before}=>${d.after}`)
+    .join(';');
+  return `${change.session.sessionId}|${change.type}|${diffSig}`;
+}
+
+export function mergeChangeHistory(
+  existing: StoredTimetableChange[],
+  incoming: TimetableChange[],
+  detectedAtIso: string,
+  maxItems: number = 50,
+): { merged: StoredTimetableChange[]; added: StoredTimetableChange[] } {
+  if (incoming.length === 0) {
+    return { merged: existing.slice(0, maxItems), added: [] };
+  }
+  const seen = new Set(existing.map((item) => item.fingerprint));
+  const added: StoredTimetableChange[] = [];
+
+  for (let i = 0; i < incoming.length; i++) {
+    const ch = incoming[i];
+    const fingerprint = buildChangeFingerprint(ch);
+    if (seen.has(fingerprint)) continue;
+    seen.add(fingerprint);
+    added.push({
+      id: `${detectedAtIso}-${i}-${ch.session.sessionId}`,
+      fingerprint,
+      sessionId: ch.session.sessionId,
+      detectedAt: detectedAtIso,
+      read: false,
+      type: ch.type,
+      title: ch.title,
+      body: ch.body,
+      subjectCode: ch.session.subjectCode,
+      subjectName: ch.session.subjectName,
+      date: ch.session.date,
+      diffs: ch.diffs ?? [],
+    });
+  }
+
+  if (added.length === 0) {
+    return { merged: existing.slice(0, maxItems), added: [] };
+  }
+
+  const merged = [...added, ...existing].slice(0, maxItems);
+  return { merged, added };
+}
+
+export function summarizeChangeAlerts(
+  changes: TimetableChange[],
+): Array<{ title: string; body: string }> {
+  if (changes.length === 0) return [];
+  if (changes.length <= 3) {
+    return changes.map((c) => ({ title: c.title, body: c.body }));
+  }
+  const preview = changes
+    .slice(0, 2)
+    .map((c) => `${c.session.subjectCode || c.session.subjectName} (${formatShortDm(c.session.date)})`)
+    .join(', ');
+  const more = changes.length - 2;
+  return [
+    {
+      title: `Phát hiện ${changes.length} thay đổi lịch học`,
+      body: `${preview} (+${more} thay đổi khác). Mở app để xem chi tiết Trước → Sau.`,
+    },
+  ];
+}
+
+export function groupSessionsByWeekDates(
+  sessions: ClassSession[],
+  weekDates: string[],
+): WeekDayGroup[] {
+  const byDate = new Map<string, ClassSession[]>();
+  for (const s of sessions) {
+    const arr = byDate.get(s.date) ?? [];
+    arr.push(s);
+    byDate.set(s.date, arr);
+  }
+  return weekDates.map((date) => {
+    const dayOfWeek = getDayOfWeekFromYmd(date);
+    const list = (byDate.get(date) ?? []).slice().sort((a, b) => {
+      if (a.startPeriod !== b.startPeriod) return a.startPeriod - b.startPeriod;
+      if (a.startTime !== b.startTime) return a.startTime.localeCompare(b.startTime);
+      return a.subjectCode.localeCompare(b.subjectCode);
+    });
+    return {
+      date,
+      dayOfWeek,
+      dayLabel: formatVietnameseDayLabel(dayOfWeek),
+      shortDm: formatShortDm(date),
+      sessions: list,
+    };
+  });
 }
 
 /**
@@ -659,10 +1038,10 @@ export function buildMorningSummaries(
     plans.push({
       date: dateYmd,
       triggerDate,
-      title: `📅 Hôm nay có ${list.length} môn học${makeupTag}`,
+      title: `Hôm nay có ${list.length} môn học${makeupTag}`,
       body:
         list.length === 1
-          ? `${first.startTime}–${first.endTime} • ${firstLabel}${first.isMakeup ? ' [Dạy bù]' : ''}${firstRoom}`
+          ? `${first.startTime}–${first.endTime} · ${firstLabel}${first.isMakeup ? ' [Dạy bù]' : ''}${firstRoom}`
           : `${preview}${more}${firstRoom}`,
     });
   }

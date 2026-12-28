@@ -12,7 +12,7 @@ module.exports = {
     orientation: 'portrait',
     scheme: 'eiu-tkb',
     icon: './assets/icon.png',
-    userInterfaceStyle: 'light',
+    userInterfaceStyle: 'automatic',
     ios: {
       bundleIdentifier: 'vn.edu.eiu.tkb',
       buildNumber: '3',

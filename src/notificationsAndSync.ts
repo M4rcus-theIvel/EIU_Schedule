@@ -4,8 +4,10 @@ import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
 import { AuthExpiredError, fetchCurrentTimetable, signOutGoogleSafely } from './eiuApi.ts';
 import {
+  appendChangeHistory,
   clearAuthSession,
   clearCachedTimetable,
+  clearChangeHistory,
   getAuthExpiredNotified,
   loadAuthSession,
   loadCachedTimetable,
@@ -19,8 +21,14 @@ import {
   buildMorningSummaries,
   diffTimetableChanges,
   formatDateInHoChiMinh,
+  summarizeChangeAlerts,
 } from './timetableLogic.ts';
-import type { CachedTimetable, ClassSession, MorningTimeConfig } from './types.ts';
+import type {
+  CachedTimetable,
+  ClassSession,
+  MorningTimeConfig,
+  StoredTimetableChange,
+} from './types.ts';
 
 export const EIU_TIMETABLE_BACKGROUND_SYNC = 'EIU_TIMETABLE_BACKGROUND_SYNC';
 
@@ -50,6 +58,7 @@ export interface SyncOutcome {
   ok: boolean;
   cache: CachedTimetable | null;
   changeCount: number;
+  newChanges: StoredTimetableChange[];
   authExpired: boolean;
   error?: string;
 }
@@ -91,8 +100,8 @@ export async function sendTestNotification(): Promise<void> {
   }
   await Notifications.scheduleNotificationAsync({
     content: {
-      title: '🔔 Kiểm tra thông báo EIU TKB',
-      body: 'Thông báo hoạt động tốt! Lịch buổi sáng và cảnh báo dạy bù/báo nghỉ sẽ hiện tại đây.',
+      title: 'Kiểm tra thông báo EIU TKB',
+      body: 'Thông báo hoạt động tốt! Lịch buổi sáng và cảnh báo thay đổi lịch học sẽ hiện tại đây.',
       sound: 'default',
     },
     trigger: Platform.OS === 'android' ? { channelId: CHANNEL_MORNING } : null,
@@ -144,25 +153,33 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
     try {
       const activeSession = await loadAuthSession();
       if (!activeSession) {
-        return { ok: false, cache: null, changeCount: 0, authExpired: true };
+        return { ok: false, cache: null, changeCount: 0, newChanges: [], authExpired: true };
       }
       const expectedStudentId = activeSession.studentId;
       const previousCache = await loadCachedTimetable();
-      const previousSessions =
-        previousCache &&
-        previousCache.studentId === expectedStudentId &&
-        previousCache.schemaVersion === TIMETABLE_CACHE_SCHEMA_VERSION
-          ? previousCache.sessions
-          : null;
 
       const fetched = await fetchCurrentTimetable();
 
       // Guard against logout/account-switch (including re-login as same student) while fetch was in flight
       const latestSession = await loadAuthSession();
       if (startEpoch !== sessionEpoch || !latestSession || latestSession.studentId !== expectedStudentId) {
-        return { ok: false, cache: null, changeCount: 0, authExpired: false };
+        return { ok: false, cache: null, changeCount: 0, newChanges: [], authExpired: false };
       }
 
+      const previousSessions =
+        previousCache &&
+        previousCache.studentId === expectedStudentId &&
+        previousCache.schemaVersion === TIMETABLE_CACHE_SCHEMA_VERSION &&
+        previousCache.semesterCode === fetched.semesterCode
+          ? previousCache.sessions
+          : null;
+
+      // Guard against transient empty portal responses clobbering a populated cache or emitting mass removals
+      if (previousSessions && previousSessions.length > 0 && fetched.sessions.length === 0) {
+        return { ok: true, cache: previousCache, changeCount: 0, newChanges: [], authExpired: false };
+      }
+
+      const detectedAtIso = new Date().toISOString();
       const todayYmd = formatDateInHoChiMinh(new Date());
       const changes = diffTimetableChanges(previousSessions, fetched.sessions, todayYmd);
 
@@ -171,20 +188,36 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
         semesterCode: fetched.semesterCode,
         semesterName: fetched.semesterName,
         sessions: fetched.sessions,
-        lastSyncedAt: new Date().toISOString(),
+        lastSyncedAt: detectedAtIso,
         schemaVersion: TIMETABLE_CACHE_SCHEMA_VERSION,
       };
       await saveCachedTimetable(newCache);
       await setAuthExpiredNotified(false);
 
+      let addedChanges: StoredTimetableChange[] = [];
+      if (changes.length > 0) {
+        try {
+          addedChanges = await appendChangeHistory(expectedStudentId, changes, detectedAtIso);
+        } catch {
+          addedChanges = [];
+        }
+      }
+
       const morningTime = await loadMorningTime();
       await rescheduleMorningNotifications(fetched.sessions, morningTime);
 
-      for (const change of changes) {
-        await sendImmediateAlert(change.title, change.body);
+      const alerts = summarizeChangeAlerts(changes);
+      for (const alert of alerts) {
+        await sendImmediateAlert(alert.title, alert.body);
       }
 
-      return { ok: true, cache: newCache, changeCount: changes.length, authExpired: false };
+      return {
+        ok: true,
+        cache: newCache,
+        changeCount: changes.length,
+        newChanges: addedChanges,
+        authExpired: false,
+      };
     } catch (err: unknown) {
       if (err instanceof AuthExpiredError) {
         if (options.isBackground && startEpoch === sessionEpoch) {
@@ -192,7 +225,7 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
           if (!alreadyNotified) {
             await setAuthExpiredNotified(true);
             await sendImmediateAlert(
-              '⚠️ Cần đăng nhập lại EIU TKB',
+              'Cần đăng nhập lại EIU TKB',
               'Phiên đăng nhập cổng trường đã hết hạn. Mở app để đăng nhập lại và tiếp tục theo dõi lịch học.',
             );
           }
@@ -201,6 +234,7 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
           ok: false,
           cache: null,
           changeCount: 0,
+          newChanges: [],
           authExpired: true,
           error: err.message,
         };
@@ -209,6 +243,7 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
         ok: false,
         cache: null,
         changeCount: 0,
+        newChanges: [],
         authExpired: false,
         error: err instanceof Error ? err.message : 'Không thể đồng bộ thời khóa biểu.',
       };
@@ -254,6 +289,7 @@ export async function logoutAndCleanup(): Promise<void> {
     clearAuthSession(),
     wipeSavedPassword(),
     clearCachedTimetable(),
+    clearChangeHistory(),
     setAuthExpiredNotified(false),
   ]);
 }

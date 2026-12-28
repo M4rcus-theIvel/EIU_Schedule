@@ -125,7 +125,29 @@ export type TimetableChangeType =
   | 'makeup_added'
   | 'cancelled'
   | 'uncancelled'
-  | 'room_or_time_changed';
+  | 'rescheduled'
+  | 'room_or_time_changed'
+  | 'details_changed'
+  | 'session_added'
+  | 'session_removed';
+
+export type TimetableDiffField =
+  | 'date'
+  | 'time'
+  | 'period'
+  | 'room'
+  | 'campus'
+  | 'status'
+  | 'lecturer'
+  | 'note'
+  | 'onlineLink';
+
+export interface TimetableFieldDiff {
+  field: TimetableDiffField;
+  label: string;
+  before: string;
+  after: string;
+}
 
 export interface TimetableChange {
   type: TimetableChangeType;
@@ -133,6 +155,38 @@ export interface TimetableChange {
   previous?: ClassSession;
   title: string;
   body: string;
+  diffs?: TimetableFieldDiff[];
+}
+
+export interface StoredTimetableChange {
+  id: string;
+  fingerprint: string;
+  sessionId: string;
+  detectedAt: string;
+  read: boolean;
+  type: TimetableChangeType;
+  title: string;
+  body: string;
+  subjectCode: string;
+  subjectName: string;
+  date: string;
+  diffs: TimetableFieldDiff[];
+}
+
+export interface ChangeHistoryRecord {
+  studentId: string;
+  items: StoredTimetableChange[];
+}
+
+export type ThemePreference = 'system' | 'light' | 'dark';
+export type ResolvedTheme = 'light' | 'dark';
+
+export interface WeekDayGroup {
+  date: string;
+  dayOfWeek: number;
+  dayLabel: string;
+  shortDm: string;
+  sessions: ClassSession[];
 }
 
 export interface MorningSummaryPlan {
