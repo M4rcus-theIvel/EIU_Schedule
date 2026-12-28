@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
+import { Platform } from 'react-native';
 import { joinByteSafeChunks, splitIntoByteSafeChunks } from './secureChunking.ts';
 import { mergeChangeHistory } from './timetableLogic.ts';
 import type {
@@ -13,9 +14,15 @@ import type {
   TimetableChange,
 } from './types.ts';
 
-const SECURE_OPTIONS: SecureStore.SecureStoreOptions = {
-  keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
-};
+function getSecureOptions(): SecureStore.SecureStoreOptions {
+  return {
+    keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
+  };
+}
+
+function isWebPlatform(): boolean {
+  return Platform.OS === 'web';
+}
 
 const KEY_SESSION = 'eiu_auth_session';
 const KEY_SAVED_CREDS = 'eiu_saved_credentials';
@@ -39,32 +46,49 @@ function enqueueHistoryMutation<T>(task: () => Promise<T>): Promise<T> {
 export const DEFAULT_MORNING_TIME: MorningTimeConfig = { hour: 6, minute: 30 };
 
 async function setSecureItem(key: string, value: string): Promise<void> {
+  if (isWebPlatform()) {
+    try {
+      await AsyncStorage.setItem(key, value);
+    } catch {
+      // Ignore storage quota/private-mode errors on Web
+    }
+    return;
+  }
+  const options = getSecureOptions();
   const countKey = `${key}__count`;
-  const oldCountRaw = await SecureStore.getItemAsync(countKey, SECURE_OPTIONS);
+  const oldCountRaw = await SecureStore.getItemAsync(countKey, options);
   const oldCount = oldCountRaw ? Number.parseInt(oldCountRaw, 10) || 0 : 0;
 
   const chunks = splitIntoByteSafeChunks(value, 1500);
   // Write all new chunks before updating count so a killed background task never points to missing chunks
   for (let i = 0; i < chunks.length; i++) {
-    await SecureStore.setItemAsync(`${key}__${i}`, chunks[i], SECURE_OPTIONS);
+    await SecureStore.setItemAsync(`${key}__${i}`, chunks[i], options);
   }
-  await SecureStore.setItemAsync(countKey, String(chunks.length), SECURE_OPTIONS);
+  await SecureStore.setItemAsync(countKey, String(chunks.length), options);
 
   for (let i = chunks.length; i < oldCount; i++) {
-    await SecureStore.deleteItemAsync(`${key}__${i}`, SECURE_OPTIONS);
+    await SecureStore.deleteItemAsync(`${key}__${i}`, options);
   }
 }
 
 async function getSecureItem(key: string): Promise<string | null> {
+  if (isWebPlatform()) {
+    try {
+      return await AsyncStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+  const options = getSecureOptions();
   const countKey = `${key}__count`;
-  const countRaw = await SecureStore.getItemAsync(countKey, SECURE_OPTIONS);
+  const countRaw = await SecureStore.getItemAsync(countKey, options);
   if (!countRaw) return null;
   const count = Number.parseInt(countRaw, 10);
   if (!Number.isFinite(count) || count <= 0) return null;
 
   const chunks: string[] = [];
   for (let i = 0; i < count; i++) {
-    const part = await SecureStore.getItemAsync(`${key}__${i}`, SECURE_OPTIONS);
+    const part = await SecureStore.getItemAsync(`${key}__${i}`, options);
     if (part === null) return null;
     chunks.push(part);
   }
@@ -72,13 +96,22 @@ async function getSecureItem(key: string): Promise<string | null> {
 }
 
 async function deleteSecureItem(key: string): Promise<void> {
+  if (isWebPlatform()) {
+    try {
+      await AsyncStorage.removeItem(key);
+    } catch {
+      // Ignore private-mode errors on Web
+    }
+    return;
+  }
+  const options = getSecureOptions();
   const countKey = `${key}__count`;
-  const countRaw = await SecureStore.getItemAsync(countKey, SECURE_OPTIONS);
+  const countRaw = await SecureStore.getItemAsync(countKey, options);
   const count = countRaw ? Number.parseInt(countRaw, 10) || 0 : 0;
   for (let i = 0; i < count; i++) {
-    await SecureStore.deleteItemAsync(`${key}__${i}`, SECURE_OPTIONS);
+    await SecureStore.deleteItemAsync(`${key}__${i}`, options);
   }
-  await SecureStore.deleteItemAsync(countKey, SECURE_OPTIONS);
+  await SecureStore.deleteItemAsync(countKey, options);
 }
 
 export async function saveAuthSession(session: AuthSession): Promise<void> {
@@ -110,10 +143,15 @@ export async function clearAuthSession(): Promise<void> {
 }
 
 export async function savePasswordCredentials(creds: SavedCredentials): Promise<void> {
+  if (isWebPlatform()) {
+    // Never persist plaintext AAO passwords in browser storage; Web renews via refreshToken
+    return;
+  }
   await setSecureItem(KEY_SAVED_CREDS, JSON.stringify(creds));
 }
 
 export async function loadPasswordCredentials(): Promise<SavedCredentials | null> {
+  if (isWebPlatform()) return null;
   try {
     const raw = await getSecureItem(KEY_SAVED_CREDS);
     if (!raw) return null;
@@ -126,6 +164,7 @@ export async function loadPasswordCredentials(): Promise<SavedCredentials | null
 }
 
 export async function wipeSavedPassword(): Promise<void> {
+  if (isWebPlatform()) return;
   await deleteSecureItem(KEY_SAVED_CREDS);
 }
 

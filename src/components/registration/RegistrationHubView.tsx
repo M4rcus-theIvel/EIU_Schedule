@@ -1,0 +1,643 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useWindowDimensions,
+  View,
+} from 'react-native';
+import {
+  ensureNotificationSetup,
+  sendSeatAlertNotification,
+} from '../../notificationsAndSync.ts';
+import {
+  fetchOpenOfferings,
+  fetchRegisteredSections,
+  fetchStudentCtdt,
+  fetchStudentGrades,
+} from '../../registration/aaoRegistrationApi.ts';
+import { buildAuditFromAaoCtdt, reconcileAudit } from '../../registration/auditParser.ts';
+import {
+  getBuiltInAuditProgram,
+  normalizeCourseCode,
+} from '../../registration/builtInAuditPresets.ts';
+import {
+  createDefaultRegistrationState,
+  deleteCustomAuditTemplate,
+  loadCustomAuditTemplates,
+  loadRegistrationUserState,
+  loadVolatileRegistrationCache,
+  resetStudentRegistrationPlanningData,
+  saveCustomAuditTemplate,
+  saveRegistrationUserState,
+  saveVolatileRegistrationCache,
+} from '../../registration/storage.ts';
+import type {
+  AuditProgram,
+  DraftSchedulePlan,
+  EiuCtdtData,
+  EiuGradesData,
+  OpenCourseSection,
+  OpenOfferingsSnapshot,
+  RecommendedSchedule,
+  RegistrationUserState,
+  SavedCustomAuditTemplate,
+  SchedulerPreferences,
+} from '../../registration/types.ts';
+import type { AppTheme } from '../../theme.ts';
+import type { ClassSession } from '../../types.ts';
+import { RefreshIcon } from '../Icons.tsx';
+import { GlassSurface } from '../LiquidGlass.tsx';
+import { AuditView } from './AuditView.tsx';
+import { AutoSchedulerView } from './AutoSchedulerView.tsx';
+import { DraftPlansAndLiveRegView } from './DraftPlansAndLiveRegView.tsx';
+import { TimeSlotSearchView } from './TimeSlotSearchView.tsx';
+
+type SubTab = 'audit' | 'search' | 'scheduler' | 'plans';
+
+interface RegistrationHubViewProps {
+  theme: AppTheme;
+  studentId: string;
+  studentName: string;
+  currentSessions: ClassSession[];
+  onRefreshMainTimetable: () => Promise<void>;
+}
+
+const SUB_TABS: Array<{ id: SubTab; label: string }> = [
+  { id: 'audit', label: 'Audit' },
+  { id: 'search', label: 'Tìm giờ' },
+  { id: 'scheduler', label: 'Gợi ý TKB' },
+  { id: 'plans', label: 'Nháp & ĐK' },
+];
+
+export function RegistrationHubView({
+  theme,
+  studentId,
+  studentName,
+  currentSessions,
+  onRefreshMainTimetable,
+}: RegistrationHubViewProps) {
+  const { width } = useWindowDimensions();
+  const isWide = width >= 960;
+
+  const [subTab, setSubTab] = useState<SubTab>('audit');
+  const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState('');
+
+  const [userState, setUserState] = useState<RegistrationUserState>(() =>
+    createDefaultRegistrationState(studentId),
+  );
+  const [customTemplates, setCustomTemplates] = useState<SavedCustomAuditTemplate[]>([]);
+  const [grades, setGrades] = useState<EiuGradesData | null>(null);
+  const [ctdt, setCtdt] = useState<EiuCtdtData | null>(null);
+  const [offerings, setOfferings] = useState<OpenOfferingsSnapshot | null>(null);
+  const [registeredSections, setRegisteredSections] = useState<OpenCourseSection[]>([]);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const persistState = useCallback(
+    (updater: (prev: RegistrationUserState) => RegistrationUserState) => {
+      setUserState((prev) => {
+        const next = updater(prev);
+        void saveRegistrationUserState(studentId, next);
+        return next;
+      });
+    },
+    [studentId],
+  );
+
+  const syncAcademicData = useCallback(async () => {
+    setSyncing(true);
+    setSyncError('');
+    try {
+      const [gradesRes, ctdtRes, offerRes, regRes] = await Promise.allSettled([
+        fetchStudentGrades(),
+        fetchStudentCtdt(),
+        fetchOpenOfferings(),
+        fetchRegisteredSections(),
+      ]);
+
+      if (!mountedRef.current) return;
+
+      const nextGrades = gradesRes.status === 'fulfilled' ? gradesRes.value : grades;
+      const nextCtdt = ctdtRes.status === 'fulfilled' ? ctdtRes.value : ctdt;
+      const nextOfferings = offerRes.status === 'fulfilled' ? offerRes.value : offerings;
+      const nextRegistered = regRes.status === 'fulfilled' ? regRes.value.sections : registeredSections;
+
+      if (gradesRes.status === 'fulfilled') setGrades(gradesRes.value);
+      if (ctdtRes.status === 'fulfilled') setCtdt(ctdtRes.value);
+      if (offerRes.status === 'fulfilled') setOfferings(offerRes.value);
+      if (regRes.status === 'fulfilled') setRegisteredSections(regRes.value.sections);
+
+      const failures = [gradesRes, ctdtRes, offerRes, regRes].filter((r) => r.status === 'rejected');
+      if (failures.length === 4) {
+        const firstReason = failures[0] as PromiseRejectedResult;
+        setSyncError(
+          firstReason.reason instanceof Error
+            ? firstReason.reason.message
+            : 'Không thể tải dữ liệu học vụ từ cổng AAO.',
+        );
+      } else {
+        await saveVolatileRegistrationCache({
+          studentId,
+          grades: nextGrades,
+          ctdt: nextCtdt,
+          offerings: nextOfferings,
+          registeredCodes: nextRegistered.map((s) => s.normalizedCode),
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    } finally {
+      if (mountedRef.current) setSyncing(false);
+    }
+  }, [studentId, grades, ctdt, offerings, registeredSections]);
+
+  // Initial load from local storage + background refresh
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const [storedState, storedTemplates, cached] = await Promise.all([
+        loadRegistrationUserState(studentId),
+        loadCustomAuditTemplates(),
+        loadVolatileRegistrationCache(studentId),
+      ]);
+      if (!active) return;
+      setUserState(storedState);
+      setCustomTemplates(storedTemplates);
+      if (cached) {
+        setGrades(cached.grades);
+        setCtdt(cached.ctdt);
+        setOfferings(cached.offerings);
+      }
+      setLoading(false);
+      void syncAcademicData();
+    })();
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [studentId]);
+
+  const checkWatchlistSeats = useCallback(async () => {
+    if (userState.watchlist.length === 0) return;
+    const latest = await fetchOpenOfferings();
+    if (!mountedRef.current) return;
+    setOfferings(latest);
+    if (!latest.isLiveRegistrationOpen) return;
+
+    const byId = new Map(latest.sections.map((s) => [s.idToHoc, s]));
+    const nowIso = new Date().toISOString();
+    const alerts: Array<{ code: string; name: string; group: string; rem: number }> = [];
+
+    persistState((prev) => ({
+      ...prev,
+      watchlist: prev.watchlist.map((item) => {
+        const live = byId.get(item.idToHoc);
+        if (!live || live.remainingSeats === null) return item;
+        const prevRem = item.lastKnownRemaining ?? 0;
+        if (live.remainingSeats > 0 && prevRem <= 0) {
+          alerts.push({
+            code: item.subjectCode,
+            name: item.subjectName,
+            group: item.group,
+            rem: live.remainingSeats,
+          });
+          return { ...item, lastKnownRemaining: live.remainingSeats, lastCheckedAt: nowIso, lastNotifiedAt: nowIso };
+        }
+        return { ...item, lastKnownRemaining: live.remainingSeats, lastCheckedAt: nowIso };
+      }),
+    }));
+
+    for (const a of alerts) {
+      await sendSeatAlertNotification(
+        `Có chỗ trống: ${a.code} (${a.group})`,
+        `${a.name} còn ${a.rem} slot trống — mở tab Nháp & ĐK để xác nhận.`,
+      );
+    }
+  }, [userState.watchlist.length, persistState]);
+
+  // Polite foreground polling for Web/open tab when watchlist has items (90s interval, paused when hidden)
+  useEffect(() => {
+    if (userState.watchlist.length === 0 || !offerings?.isLiveRegistrationOpen) return;
+    const id = setInterval(() => {
+      if (Platform.OS === 'web' && typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      void checkWatchlistSeats();
+    }, 90_000);
+    return () => clearInterval(id);
+  }, [userState.watchlist.length, offerings?.isLiveRegistrationOpen, checkWatchlistSeats]);
+
+  const activeProgram = useMemo<AuditProgram | null>(() => {
+    const customHit = customTemplates.find((t) => t.id === userState.selectedPresetId);
+    if (customHit) return customHit.program;
+
+    if (userState.selectedPresetId === 'aao-auto-ctdt') {
+      if (ctdt) return buildAuditFromAaoCtdt(ctdt, studentId);
+      return getBuiltInAuditProgram('cit-pm-k2023');
+    }
+
+    return getBuiltInAuditProgram(userState.selectedPresetId) ?? getBuiltInAuditProgram('cit-pm-k2023');
+  }, [userState.selectedPresetId, customTemplates, ctdt, studentId]);
+
+  const reconciledAudit = useMemo(() => {
+    if (!activeProgram) return null;
+    return reconcileAudit({
+      program: activeProgram,
+      grades,
+      currentSessions,
+      registeredCourseCodes: registeredSections.map((s) => s.normalizedCode),
+      openSections: offerings?.sections ?? [],
+      overrides: userState.manualOverrides,
+      ieltsScore: userState.ieltsScore,
+    });
+  }, [
+    activeProgram,
+    grades,
+    currentSessions,
+    registeredSections,
+    offerings,
+    userState.manualOverrides,
+    userState.ieltsScore,
+  ]);
+
+  const activeDraft =
+    userState.draftPlans.find((d) => d.id === userState.activeDraftId) ??
+    userState.draftPlans[0] ??
+    null;
+
+  const activeDraftSections = useMemo(() => {
+    const byId = new Map((offerings?.sections ?? []).map((s) => [s.idToHoc, s]));
+    return (activeDraft?.sectionIds ?? [])
+      .map((id) => byId.get(id))
+      .filter((x): x is OpenCourseSection => Boolean(x));
+  }, [activeDraft, offerings]);
+
+  const watchedIds = useMemo(
+    () => new Set(userState.watchlist.map((w) => w.idToHoc)),
+    [userState.watchlist],
+  );
+
+  const handleTogglePin = (courseCode: string) => {
+    const norm = normalizeCourseCode(courseCode);
+    persistState((prev) => {
+      const exists = prev.preferences.pinnedCourseCodes.includes(norm);
+      return {
+        ...prev,
+        preferences: {
+          ...prev.preferences,
+          pinnedCourseCodes: exists
+            ? prev.preferences.pinnedCourseCodes.filter((c) => c !== norm)
+            : [...prev.preferences.pinnedCourseCodes, norm],
+        },
+      };
+    });
+  };
+
+  const handleToggleWaive = (courseCode: string) => {
+    const norm = normalizeCourseCode(courseCode);
+    persistState((prev) => {
+      const nextOverrides = { ...prev.manualOverrides };
+      if (nextOverrides[norm]) {
+        delete nextOverrides[norm];
+      } else {
+        nextOverrides[norm] = { status: 'waived', updatedAt: new Date().toISOString() };
+      }
+      return { ...prev, manualOverrides: nextOverrides };
+    });
+  };
+
+  const handleSaveImportedTemplate = async (program: AuditProgram, label: string) => {
+    const tpl: SavedCustomAuditTemplate = {
+      id: `tpl-${Date.now().toString(36)}`,
+      label,
+      majorCode: program.majorCode,
+      cohortLabel: program.cohortLabel,
+      savedAt: new Date().toISOString(),
+      program: { ...program, source: 'custom_template' },
+    };
+    const updated = await saveCustomAuditTemplate(tpl);
+    setCustomTemplates(updated);
+    persistState((prev) => ({ ...prev, selectedPresetId: tpl.id }));
+  };
+
+  const handleDeleteCustomTemplate = async (templateId: string) => {
+    const updated = await deleteCustomAuditTemplate(templateId);
+    setCustomTemplates(updated);
+    if (userState.selectedPresetId === templateId) {
+      persistState((prev) => ({ ...prev, selectedPresetId: 'cit-pm-k2023' }));
+    }
+  };
+
+  const handleAddSectionToDraft = (sec: OpenCourseSection) => {
+    persistState((prev) => {
+      let drafts = [...prev.draftPlans];
+      let targetId = prev.activeDraftId ?? drafts[0]?.id ?? null;
+      if (!targetId) {
+        const newDraft: DraftSchedulePlan = {
+          id: `draft-${Date.now().toString(36)}`,
+          name: 'Phương án A',
+          semesterName: offerings?.semesterName ?? '',
+          sectionIds: [],
+          backupSectionIdsByCourse: {},
+          updatedAt: new Date().toISOString(),
+        };
+        drafts = [newDraft];
+        targetId = newDraft.id;
+      }
+      drafts = drafts.map((d) => {
+        if (d.id !== targetId) return d;
+        if (d.sectionIds.includes(sec.idToHoc)) return d;
+        return { ...d, sectionIds: [...d.sectionIds, sec.idToHoc], updatedAt: new Date().toISOString() };
+      });
+      return { ...prev, draftPlans: drafts, activeDraftId: targetId };
+    });
+  };
+
+  const handleSaveRecommendationAsDraft = (rec: RecommendedSchedule) => {
+    const labelLetter = String.fromCharCode(65 + (userState.draftPlans.length % 26));
+    const backupIds: Record<string, string[]> = {};
+    for (const [k, list] of Object.entries(rec.backupSectionsByCourse)) {
+      backupIds[k] = list.map((s) => s.idToHoc);
+    }
+    const newPlan: DraftSchedulePlan = {
+      id: `draft-${Date.now().toString(36)}`,
+      name: `Phương án ${labelLetter}`,
+      semesterName: offerings?.semesterName ?? '',
+      sectionIds: rec.sections.map((s) => s.idToHoc),
+      backupSectionIdsByCourse: backupIds,
+      updatedAt: new Date().toISOString(),
+    };
+    persistState((prev) => ({
+      ...prev,
+      draftPlans: [newPlan, ...prev.draftPlans].slice(0, 8),
+      activeDraftId: newPlan.id,
+    }));
+    setSubTab('plans');
+  };
+
+  const handleToggleWatch = async (sec: OpenCourseSection) => {
+    if (watchedIds.has(sec.idToHoc)) {
+      persistState((prev) => ({
+        ...prev,
+        watchlist: prev.watchlist.filter((w) => w.idToHoc !== sec.idToHoc),
+      }));
+      return;
+    }
+    // Request notification permission only from an explicit user gesture
+    void ensureNotificationSetup(true);
+    persistState((prev) => ({
+      ...prev,
+      watchlist: [
+        {
+          idToHoc: sec.idToHoc,
+          subjectCode: sec.subjectCode,
+          subjectName: sec.subjectName,
+          group: sec.group,
+          addedAt: new Date().toISOString(),
+          lastKnownRemaining: sec.remainingSeats,
+        },
+        ...prev.watchlist,
+      ],
+    }));
+  };
+
+  const handleAfterMutations = async () => {
+    await Promise.allSettled([
+      fetchRegisteredSections().then((r) => setRegisteredSections(r.sections)),
+      fetchOpenOfferings().then((o) => setOfferings(o)),
+      onRefreshMainTimetable(),
+    ]);
+  };
+
+  const handleResetPlanningData = async () => {
+    await resetStudentRegistrationPlanningData(studentId);
+    setUserState(createDefaultRegistrationState(studentId));
+  };
+
+  if (loading) {
+    return (
+      <View style={styles.center}>
+        <ActivityIndicator color={theme.accent} size="large" />
+        <Text style={[styles.statusText, { color: theme.textMuted }]}>
+          Đang tải dữ liệu Audit & Đăng ký...
+        </Text>
+      </View>
+    );
+  }
+
+  return (
+    <ScrollView
+      style={styles.flex}
+      contentContainerStyle={[styles.scrollContent, isWide && styles.scrollContentWide]}
+      showsVerticalScrollIndicator={false}
+    >
+      {/* Top Status & Sync Card */}
+      <GlassSurface theme={theme} variant="chrome" radius={20} contentStyle={styles.syncBar}>
+        <View style={styles.flex}>
+          <Text style={[styles.syncTitle, { color: theme.textPrimary }]}>
+            {offerings?.semesterName || 'Chưa đồng bộ học kỳ'}
+          </Text>
+          <Text style={[styles.syncSub, { color: theme.textMuted }]}>
+            {offerings
+              ? `${offerings.sourceLabel} · ${offerings.sections.length} nhóm lớp`
+              : 'Bấm làm mới để tải bảng điểm & môn mở từ AAO'}
+          </Text>
+        </View>
+        <Pressable
+          onPress={() => void syncAcademicData()}
+          disabled={syncing}
+          style={[styles.refreshBtn, { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder }]}
+        >
+          {syncing ? (
+            <ActivityIndicator size="small" color={theme.accent} />
+          ) : (
+            <RefreshIcon size={14} color={theme.accent} />
+          )}
+          <Text style={[styles.refreshText, { color: theme.accentText }]}>
+            {syncing ? 'Đang tải' : 'Đồng bộ'}
+          </Text>
+        </Pressable>
+      </GlassSurface>
+
+      {syncError ? (
+        <View style={[styles.errBanner, { backgroundColor: theme.dangerSoftBg, borderColor: theme.dangerSoftBorder }]}>
+          <Text style={[styles.errText, { color: theme.dangerText }]}>{syncError}</Text>
+        </View>
+      ) : null}
+
+      {/* Sub-tab Segmented Bar */}
+      <GlassSurface theme={theme} variant="chrome" radius={999} contentStyle={styles.subTabBar}>
+        {SUB_TABS.map((t) => {
+          const active = subTab === t.id;
+          return (
+            <Pressable
+              key={t.id}
+              onPress={() => setSubTab(t.id)}
+              style={[
+                styles.subTabBtn,
+                active && { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder, borderWidth: 1 },
+              ]}
+            >
+              <Text
+                numberOfLines={1}
+                style={[styles.subTabText, { color: active ? theme.accentText : theme.textSecondary }]}
+              >
+                {t.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </GlassSurface>
+
+      {/* Active Sub-view */}
+      {subTab === 'audit' ? (
+        <AuditView
+          theme={theme}
+          studentId={studentId}
+          studentName={studentName}
+          audit={reconciledAudit}
+          selectedPresetId={userState.selectedPresetId}
+          customTemplates={customTemplates}
+          ieltsScore={userState.ieltsScore}
+          pinnedCodes={userState.preferences.pinnedCourseCodes}
+          overrides={userState.manualOverrides}
+          onSelectPreset={(presetId) => persistState((p) => ({ ...p, selectedPresetId: presetId }))}
+          onSaveImportedTemplate={handleSaveImportedTemplate}
+          onDeleteCustomTemplate={handleDeleteCustomTemplate}
+          onChangeIelts={(score) => persistState((p) => ({ ...p, ieltsScore: score }))}
+          onTogglePin={handleTogglePin}
+          onToggleWaive={handleToggleWaive}
+          onResetPlanningData={handleResetPlanningData}
+        />
+      ) : null}
+
+      {subTab === 'search' ? (
+        <TimeSlotSearchView
+          theme={theme}
+          audit={reconciledAudit}
+          openSections={offerings?.sections ?? []}
+          activeDraftSections={activeDraftSections}
+          watchedIds={watchedIds}
+          onAddSectionToDraft={handleAddSectionToDraft}
+          onToggleWatchSection={(sec) => void handleToggleWatch(sec)}
+        />
+      ) : null}
+
+      {subTab === 'scheduler' ? (
+        <AutoSchedulerView
+          theme={theme}
+          audit={reconciledAudit}
+          openSections={offerings?.sections ?? []}
+          preferences={userState.preferences}
+          onUpdatePreferences={(next: SchedulerPreferences) =>
+            persistState((p) => ({ ...p, preferences: next }))
+          }
+          onSaveRecommendationAsDraft={handleSaveRecommendationAsDraft}
+        />
+      ) : null}
+
+      {subTab === 'plans' ? (
+        <DraftPlansAndLiveRegView
+          theme={theme}
+          offerings={offerings}
+          registeredSections={registeredSections}
+          draftPlans={userState.draftPlans}
+          activeDraftId={userState.activeDraftId}
+          watchlist={userState.watchlist}
+          onSelectDraft={(draftId) => persistState((p) => ({ ...p, activeDraftId: draftId }))}
+          onCreateEmptyDraft={() => {
+            const letter = String.fromCharCode(65 + (userState.draftPlans.length % 26));
+            const newDraft: DraftSchedulePlan = {
+              id: `draft-${Date.now().toString(36)}`,
+              name: `Phương án ${letter}`,
+              semesterName: offerings?.semesterName ?? '',
+              sectionIds: [],
+              backupSectionIdsByCourse: {},
+              updatedAt: new Date().toISOString(),
+            };
+            persistState((p) => ({ ...p, draftPlans: [newDraft, ...p.draftPlans], activeDraftId: newDraft.id }));
+          }}
+          onDeleteDraft={(draftId) =>
+            persistState((p) => {
+              const next = p.draftPlans.filter((d) => d.id !== draftId);
+              return { ...p, draftPlans: next, activeDraftId: next[0]?.id ?? null };
+            })
+          }
+          onRemoveSectionFromDraft={(sectionId) =>
+            persistState((p) => ({
+              ...p,
+              draftPlans: p.draftPlans.map((d) =>
+                d.id === (activeDraft?.id ?? '')
+                  ? { ...d, sectionIds: d.sectionIds.filter((id) => id !== sectionId) }
+                  : d,
+              ),
+            }))
+          }
+          onSwapWithBackup={(oldId, backupId) =>
+            persistState((p) => ({
+              ...p,
+              draftPlans: p.draftPlans.map((d) => {
+                if (d.id !== (activeDraft?.id ?? '')) return d;
+                return {
+                  ...d,
+                  sectionIds: d.sectionIds.map((id) => (id === oldId ? backupId : id)),
+                };
+              }),
+            }))
+          }
+          onRemoveWatch={(idToHoc) =>
+            persistState((p) => ({
+              ...p,
+              watchlist: p.watchlist.filter((w) => w.idToHoc !== idToHoc),
+            }))
+          }
+          onCheckWatchlistNow={checkWatchlistSeats}
+          onAfterMutations={handleAfterMutations}
+        />
+      ) : null}
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  flex: { flex: 1 },
+  center: { flex: 1, justifyContent: 'center', alignItems: 'center', gap: 10 },
+  statusText: { fontSize: 13, fontWeight: '600' },
+  scrollContent: { gap: 12, paddingTop: 2, paddingBottom: 110 },
+  scrollContentWide: { paddingHorizontal: 12 },
+  syncBar: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14, paddingVertical: 11 },
+  syncTitle: { fontSize: 13.5, fontWeight: '800' },
+  syncSub: { fontSize: 11, fontWeight: '500' },
+  refreshBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  refreshText: { fontSize: 11.5, fontWeight: '700' },
+  errBanner: { borderRadius: 14, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 8 },
+  errText: { fontSize: 11.5, fontWeight: '600' },
+  subTabBar: { flexDirection: 'row', padding: 4, gap: 4 },
+  subTabBtn: {
+    flex: 1,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  subTabText: { fontSize: 11.5, fontWeight: '800' },
+});

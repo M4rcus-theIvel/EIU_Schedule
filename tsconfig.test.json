@@ -9,6 +9,12 @@
     "src/types.ts",
     "src/timetableLogic.ts",
     "src/secureChunking.ts",
+    "src/registration/types.ts",
+    "src/registration/builtInAuditPresets.ts",
+    "src/registration/auditParser.ts",
+    "src/registration/auditExporter.ts",
+    "src/registration/scheduleParser.ts",
+    "src/registration/schedulerEngine.ts",
     "tests/**/*.ts"
   ],
   "exclude": ["node_modules"]

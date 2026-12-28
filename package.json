@@ -1,29 +1,40 @@
 {
   "name": "eiu-tkb-mobile",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "private": true,
   "main": "index.ts",
   "scripts": {
     "start": "expo start",
+    "web": "expo start --web",
+    "web:build": "expo export -p web",
+    "web:serve": "node scripts/webProxyServer.mjs",
     "android": "expo run:android",
     "ios": "expo run:ios",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "node --test tests/timetableLogic.test.ts"
+    "test": "node --test tests/timetableLogic.test.ts tests/proxyRules.test.ts tests/builtInAuditPresets.test.ts tests/auditParser.test.ts tests/auditExporter.test.ts tests/scheduleParser.test.ts tests/schedulerEngine.test.ts"
   },
   "dependencies": {
+    "@expo/metro-runtime": "~6.1.2",
     "@react-native-async-storage/async-storage": "2.2.0",
     "@react-native-google-signin/google-signin": "^17.0.0",
     "expo": "~54.0.0",
     "expo-background-task": "~1.0.10",
     "expo-blur": "~15.0.8",
+    "expo-document-picker": "~14.0.8",
+    "expo-file-system": "~19.0.24",
     "expo-linear-gradient": "~15.0.8",
     "expo-notifications": "~0.32.17",
     "expo-secure-store": "~15.0.8",
+    "expo-sharing": "~14.0.8",
     "expo-status-bar": "~3.0.9",
     "expo-task-manager": "~14.0.9",
+    "fflate": "^0.8.4",
     "react": "19.1.0",
+    "react-dom": "19.1.0",
     "react-native": "0.81.5",
-    "react-native-svg": "15.12.1"
+    "react-native-svg": "15.12.1",
+    "react-native-web": "^0.21.0",
+    "xlsx": "^0.18.5"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

@@ -8,19 +8,24 @@ module.exports = {
   expo: {
     name: 'EIU Thời Khóa Biểu',
     slug: 'eiu-tkb',
-    version: '1.0.2',
+    version: '1.1.0',
     orientation: 'portrait',
     scheme: 'eiu-tkb',
     icon: './assets/icon.png',
     userInterfaceStyle: 'automatic',
     ios: {
       bundleIdentifier: 'vn.edu.eiu.tkb',
-      buildNumber: '3',
+      buildNumber: '4',
       supportsTablet: true,
+    },
+    web: {
+      bundler: 'metro',
+      output: 'single',
+      favicon: './assets/icon.png',
     },
     android: {
       package: 'vn.edu.eiu.tkb',
-      versionCode: 3,
+      versionCode: 4,
       adaptiveIcon: {
         foregroundImage: './assets/adaptive-icon.png',
         backgroundColor: '#005A9C',
@@ -39,6 +44,7 @@ module.exports = {
       './plugins/withIosFreeSideload',
       './plugins/withEiuTlsTrust',
       'expo-secure-store',
+      'expo-document-picker',
       'expo-notifications',
       'expo-background-task',
       [

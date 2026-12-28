@@ -15,6 +15,9 @@ import type {
   TimetableChange,
   TimetableFieldDiff,
   WeekDayGroup,
+  WeekGridDayColumn,
+  WeekGridEvent,
+  WeekGridLayout,
 } from './types.ts';
 
 export const AUTH_SESSION_SCHEMA_VERSION = 2;
@@ -334,6 +337,185 @@ function fallbackPeriodTime(period: number, isEnd: boolean): string {
   const hour = Math.floor(totalMinutes / 60);
   const min = totalMinutes % 60;
   return `${pad2(hour)}:${pad2(min)}`;
+}
+
+export function eiuPeriodToTimeRange(
+  startPeriod: number,
+  periodCount: number,
+): { startTime: string; endTime: string; startMinutes: number; endMinutes: number } {
+  const safeStart = Number.isFinite(startPeriod) && startPeriod >= 1 ? Math.floor(startPeriod) : 1;
+  const safeCount = Number.isFinite(periodCount) && periodCount >= 1 ? Math.floor(periodCount) : 1;
+  const startMinutes = Math.max(0, Math.min(1440, 7 * 60 + 30 + (safeStart - 1) * 30));
+  const endMinutes = Math.max(
+    Math.min(1440, startMinutes + 30),
+    Math.min(1440, 7 * 60 + 30 + (safeStart - 1 + safeCount) * 30),
+  );
+  return {
+    startTime: `${pad2(Math.floor(startMinutes / 60))}:${pad2(startMinutes % 60)}`,
+    endTime: `${pad2(Math.floor(endMinutes / 60))}:${pad2(endMinutes % 60)}`,
+    startMinutes,
+    endMinutes,
+  };
+}
+
+function parseClockMinutes(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const m = /^(\d{1,2}):(\d{2})/.exec(raw.trim());
+  if (!m) return null;
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || hour < 0 || hour > 24 || minute < 0 || minute > 59) {
+    return null;
+  }
+  return Math.min(1440, hour * 60 + minute);
+}
+
+function assignOverlapLanes(
+  rawEvents: Array<Omit<WeekGridEvent, 'laneIndex' | 'laneCount'>>,
+): WeekGridEvent[] {
+  if (rawEvents.length === 0) return [];
+  const sorted = [...rawEvents].sort((a, b) => {
+    if (a.startMinutes !== b.startMinutes) return a.startMinutes - b.startMinutes;
+    if (a.endMinutes !== b.endMinutes) return b.endMinutes - a.endMinutes;
+    return a.session.subjectCode.localeCompare(b.session.subjectCode);
+  });
+
+  // Partition into connected overlap clusters so lane counts stay minimal per cluster
+  const clusters: Array<typeof sorted> = [];
+  let currentCluster: typeof sorted = [];
+  let clusterEnd = -1;
+
+  for (const ev of sorted) {
+    if (currentCluster.length === 0 || ev.startMinutes < clusterEnd) {
+      currentCluster.push(ev);
+      clusterEnd = Math.max(clusterEnd, ev.endMinutes);
+    } else {
+      clusters.push(currentCluster);
+      currentCluster = [ev];
+      clusterEnd = ev.endMinutes;
+    }
+  }
+  if (currentCluster.length > 0) clusters.push(currentCluster);
+
+  const result: WeekGridEvent[] = [];
+  for (const cluster of clusters) {
+    const laneEnds: number[] = [];
+    const assigned: Array<{ ev: Omit<WeekGridEvent, 'laneIndex' | 'laneCount'>; laneIndex: number }> = [];
+
+    for (const ev of cluster) {
+      let lane = laneEnds.findIndex((endMin) => endMin <= ev.startMinutes);
+      if (lane < 0) {
+        lane = laneEnds.length;
+        laneEnds.push(ev.endMinutes);
+      } else {
+        laneEnds[lane] = ev.endMinutes;
+      }
+      assigned.push({ ev, laneIndex: lane });
+    }
+
+    const laneCount = Math.max(1, laneEnds.length);
+    for (const item of assigned) {
+      result.push({
+        ...item.ev,
+        laneIndex: item.laneIndex,
+        laneCount,
+      });
+    }
+  }
+  return result;
+}
+
+export function computeWeekGridLayout(
+  sessions: ClassSession[],
+  weekDates: string[],
+  todayYmd: string,
+): WeekGridLayout {
+  const safeDates = weekDates.slice(0, 7);
+  const sundayDate = safeDates[6] ?? '';
+  const hasSundaySession =
+    sundayDate !== '' && sessions.some((s) => s.date === sundayDate);
+  const hasSunday = hasSundaySession || (sundayDate !== '' && todayYmd === sundayDate);
+  const visibleDates = hasSunday ? safeDates : safeDates.slice(0, 6);
+
+  const eventsByDate = new Map<string, Array<Omit<WeekGridEvent, 'laneIndex' | 'laneCount'>>>();
+  let minStart = 7 * 60; // 07:00 default
+  let maxEnd = 17 * 60 + 30; // 17:30 default
+  let totalActiveSessions = 0;
+
+  for (const d of visibleDates) {
+    eventsByDate.set(d, []);
+  }
+
+  for (const session of sessions) {
+    const bucket = eventsByDate.get(session.date);
+    if (!bucket) continue;
+    if (!session.isCancelled) totalActiveSessions += 1;
+
+    const fallback = eiuPeriodToTimeRange(session.startPeriod, session.periodCount);
+    const parsedStart = parseClockMinutes(session.startTime);
+    const parsedEnd = parseClockMinutes(session.endTime);
+
+    let startMinutes = parsedStart ?? fallback.startMinutes;
+    let endMinutes = parsedEnd ?? fallback.endMinutes;
+    startMinutes = Math.max(0, Math.min(1410, startMinutes));
+    if (endMinutes <= startMinutes) {
+      endMinutes = Math.min(1440, Math.max(startMinutes + 30, fallback.endMinutes));
+    } else {
+      endMinutes = Math.min(1440, Math.max(startMinutes + 30, endMinutes));
+    }
+
+    const displayStartTime =
+      parsedStart !== null
+        ? `${pad2(Math.floor(startMinutes / 60))}:${pad2(startMinutes % 60)}`
+        : fallback.startTime;
+    const displayEndTime =
+      parsedEnd !== null && parsedEnd > startMinutes
+        ? `${pad2(Math.floor(parsedEnd / 60))}:${pad2(parsedEnd % 60)}`
+        : `${pad2(Math.floor(endMinutes / 60))}:${pad2(endMinutes % 60)}`;
+
+    if (startMinutes < minStart) {
+      minStart = Math.max(0, Math.floor(startMinutes / 60) * 60);
+    }
+    if (endMinutes > maxEnd) {
+      maxEnd = Math.min(1440, Math.ceil(endMinutes / 60) * 60);
+    }
+
+    bucket.push({
+      session,
+      startMinutes,
+      endMinutes,
+      displayStartTime,
+      displayEndTime,
+    });
+  }
+
+  const columns: WeekGridDayColumn[] = visibleDates.map((date) => {
+    const dow = getDayOfWeekFromYmd(date);
+    return {
+      date,
+      dayOfWeek: dow,
+      dayLabel: formatVietnameseDayLabel(dow),
+      shortLabel: formatShortWeekdayLabel(dow),
+      shortDm: formatShortDm(date),
+      isToday: date === todayYmd,
+      events: assignOverlapLanes(eventsByDate.get(date) ?? []),
+    };
+  });
+
+  const hourMarks: number[] = [];
+  const firstHour = Math.ceil(minStart / 60) * 60;
+  for (let m = firstHour; m <= maxEnd; m += 60) {
+    hourMarks.push(m);
+  }
+
+  return {
+    columns,
+    startMinutes: minStart,
+    endMinutes: Math.max(minStart + 60, maxEnd),
+    hourMarks,
+    hasSunday,
+    totalActiveSessions,
+  };
 }
 
 function normalizeTime(raw: string | null | undefined): string {

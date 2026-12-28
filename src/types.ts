@@ -189,6 +189,35 @@ export interface WeekDayGroup {
   sessions: ClassSession[];
 }
 
+export interface WeekGridEvent {
+  session: ClassSession;
+  startMinutes: number;
+  endMinutes: number;
+  displayStartTime: string;
+  displayEndTime: string;
+  laneIndex: number;
+  laneCount: number;
+}
+
+export interface WeekGridDayColumn {
+  date: string;
+  dayOfWeek: number;
+  dayLabel: string;
+  shortLabel: string;
+  shortDm: string;
+  isToday: boolean;
+  events: WeekGridEvent[];
+}
+
+export interface WeekGridLayout {
+  columns: WeekGridDayColumn[];
+  startMinutes: number;
+  endMinutes: number;
+  hourMarks: number[];
+  hasSunday: boolean;
+  totalActiveSessions: number;
+}
+
 export interface MorningSummaryPlan {
   date: string;
   triggerDate: Date;

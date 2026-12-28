@@ -25,16 +25,19 @@ import { ChangeHistoryModal } from './src/components/ChangeHistoryModal.tsx';
 import { ClassCard } from './src/components/ClassCard.tsx';
 import {
   BellIcon,
+  CalendarTabIcon,
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   CloseIcon,
+  CompassRegIcon,
   MoonIcon,
   RefreshIcon,
   SlidersIcon,
   SunIcon,
 } from './src/components/Icons.tsx';
 import { AmbientBackdrop, GlassSurface } from './src/components/LiquidGlass.tsx';
+import { RegistrationHubView } from './src/components/registration/RegistrationHubView.tsx';
 import { WeekAgendaView } from './src/components/WeekAgendaView.tsx';
 import {
   EIU_FORGET_PASS_URL,
@@ -88,6 +91,7 @@ import type {
 import { openExternalUrl } from './src/utils/links.ts';
 
 type ViewMode = 'day' | 'week';
+type AppMainTab = 'timetable' | 'registration';
 
 const ANDROID_TOP_INSET =
   Platform.OS === 'android' ? Math.max(RNStatusBar.currentHeight ?? 0, 36) : 0;
@@ -152,6 +156,7 @@ export default function App() {
   const todayYmd = formatDateInHoChiMinh(new Date());
   const [selectedDate, setSelectedDate] = useState(todayYmd);
   const [viewMode, setViewMode] = useState<ViewMode>('day');
+  const [activeTab, setActiveTab] = useState<AppMainTab>('timetable');
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -622,26 +627,28 @@ export default function App() {
                   </Pressable>
                 </View>
 
-                <Pressable
-                  style={styles.checkboxRow}
-                  onPress={() => setRememberPassword((prev) => !prev)}
-                >
-                  <View
-                    style={[
-                      styles.checkboxBox,
-                      { borderColor: theme.textMuted },
-                      rememberPassword && {
-                        backgroundColor: theme.accentStrong,
-                        borderColor: theme.accentStrong,
-                      },
-                    ]}
+                {Platform.OS !== 'web' ? (
+                  <Pressable
+                    style={styles.checkboxRow}
+                    onPress={() => setRememberPassword((prev) => !prev)}
                   >
-                    {rememberPassword ? <CheckIcon size={12} color="#FFFFFF" /> : null}
-                  </View>
-                  <Text style={[styles.checkboxLabel, { color: theme.textSecondary }]}>
-                    Ghi nhớ mật khẩu bảo mật để tự gia hạn khi chạy ngầm
-                  </Text>
-                </Pressable>
+                    <View
+                      style={[
+                        styles.checkboxBox,
+                        { borderColor: theme.textMuted },
+                        rememberPassword && {
+                          backgroundColor: theme.accentStrong,
+                          borderColor: theme.accentStrong,
+                        },
+                      ]}
+                    >
+                      {rememberPassword ? <CheckIcon size={12} color="#FFFFFF" /> : null}
+                    </View>
+                    <Text style={[styles.checkboxLabel, { color: theme.textSecondary }]}>
+                      Ghi nhớ mật khẩu bảo mật để tự gia hạn khi chạy ngầm
+                    </Text>
+                  </Pressable>
+                ) : null}
 
                 {authError ? (
                   <Text style={[styles.errorText, { color: theme.dangerText }]}>{authError}</Text>
@@ -932,27 +939,40 @@ export default function App() {
             </Pressable>
           ) : null}
 
-          {/* Segmented Liquid Glass Control: Ngày | Tuần */}
-          <GlassSurface
-            theme={theme}
-            variant="chrome"
-            radius={22}
-            contentStyle={styles.segmentedInner}
-          >
-            {(['day', 'week'] as const).map((mode) => {
-              const active = viewMode === mode;
-              return (
-                <Pressable
-                  key={mode}
-                  style={styles.segTap}
-                  onPress={() => {
-                    stopActiveAnimation();
-                    translateX.setValue(0);
-                    contentOpacity.setValue(1);
-                    setViewMode(mode);
-                  }}
-                >
-                  {active ? (
+          {activeTab === 'registration' ? (
+            <RegistrationHubView
+              key={session.studentId}
+              theme={theme}
+              studentId={session.studentId}
+              studentName={session.studentName}
+              currentSessions={sessions}
+              onRefreshMainTimetable={async () => {
+                await runSync(false);
+              }}
+            />
+          ) : (
+            <>
+              {/* Segmented Liquid Glass Control: Ngày | Tuần */}
+              <GlassSurface
+                theme={theme}
+                variant="chrome"
+                radius={22}
+                contentStyle={styles.segmentedInner}
+              >
+                {(['day', 'week'] as const).map((mode) => {
+                  const active = viewMode === mode;
+                  return (
+                    <Pressable
+                      key={mode}
+                      style={styles.segTap}
+                      onPress={() => {
+                        stopActiveAnimation();
+                        translateX.setValue(0);
+                        contentOpacity.setValue(1);
+                        setViewMode(mode);
+                      }}
+                    >
+                      {active ? (
                     <LinearGradient
                       colors={theme.activeSegBg}
                       start={{ x: 0, y: 0 }}
@@ -1196,6 +1216,58 @@ export default function App() {
                 </Text>
               </Animated.View>
             </ScrollView>
+          </View>
+            </>
+          )}
+
+          {/* Floating Liquid Glass Bottom Tab Bar */}
+          <View style={styles.bottomTabDock} pointerEvents="box-none">
+            <GlassSurface
+              theme={theme}
+              variant="chrome"
+              radius={999}
+              style={styles.bottomTabShell}
+              contentStyle={styles.bottomTabInner}
+            >
+              {(
+                [
+                  { id: 'timetable' as const, label: 'Lịch học' },
+                  { id: 'registration' as const, label: 'Đăng ký & Audit' },
+                ] as const
+              ).map((tab) => {
+                const active = activeTab === tab.id;
+                const tint = active ? theme.accent : theme.textMuted;
+                return (
+                  <Pressable
+                    key={tab.id}
+                    onPress={() => setActiveTab(tab.id)}
+                    style={[
+                      styles.bottomTabBtn,
+                      active && {
+                        backgroundColor: theme.accentSoftBg,
+                        borderColor: theme.accentSoftBorder,
+                        borderWidth: 1,
+                      },
+                    ]}
+                    accessibilityLabel={tab.label}
+                  >
+                    {tab.id === 'timetable' ? (
+                      <CalendarTabIcon size={17} color={tint} />
+                    ) : (
+                      <CompassRegIcon size={17} color={tint} />
+                    )}
+                    <Text
+                      style={[
+                        styles.bottomTabLabel,
+                        { color: active ? theme.accentText : theme.textSecondary },
+                      ]}
+                    >
+                      {tab.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </GlassSurface>
           </View>
         </View>
 
@@ -1623,7 +1695,7 @@ const styles = StyleSheet.create({
   // Content area
   listContent: {
     paddingTop: 2,
-    paddingBottom: 32,
+    paddingBottom: 104,
   },
   animatedStage: {
     gap: 12,
@@ -1874,5 +1946,34 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 17.5,
     marginVertical: 2,
+  },
+  bottomTabDock: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    bottom: Platform.OS === 'ios' ? 14 : 12,
+    alignItems: 'center',
+  },
+  bottomTabShell: {
+    width: '100%',
+    maxWidth: 420,
+  },
+  bottomTabInner: {
+    flexDirection: 'row',
+    padding: 5,
+    gap: 6,
+  },
+  bottomTabBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    height: 44,
+    borderRadius: 999,
+  },
+  bottomTabLabel: {
+    fontSize: 13,
+    fontWeight: '800',
   },
 });

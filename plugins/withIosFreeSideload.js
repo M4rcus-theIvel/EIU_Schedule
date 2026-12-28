@@ -31,8 +31,18 @@ function stripUnsupportedFreeEntitlements(
   entitlements,
   enableRemotePush = process.env.EXPO_ENABLE_REMOTE_PUSH === '1',
 ) {
-  if (!enableRemotePush && entitlements && typeof entitlements === 'object') {
-    delete entitlements['aps-environment'];
+  if (entitlements && typeof entitlements === 'object') {
+    if (!enableRemotePush) {
+      delete entitlements['aps-environment'];
+    }
+    for (const key of Object.keys(entitlements)) {
+      if (
+        key.startsWith('com.apple.developer.icloud-') ||
+        key.startsWith('com.apple.developer.ubiquity-')
+      ) {
+        delete entitlements[key];
+      }
+    }
   }
   return entitlements;
 }

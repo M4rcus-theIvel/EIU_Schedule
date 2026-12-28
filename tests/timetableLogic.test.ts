@@ -11,7 +11,9 @@ import {
   addDaysYmd,
   assertValidEiuEnvelope,
   buildMorningSummaries,
+  computeWeekGridLayout,
   diffTimetableChanges,
+  eiuPeriodToTimeRange,
   formatNetworkFetchError,
   generateUaHeader,
   getWeekDatesFromYmd,
@@ -645,11 +647,15 @@ test('withIosFreeSideload strips aps-environment by default and patches Podfile 
   const stripped = withIosFreeSideload.stripUnsupportedFreeEntitlements(
     {
       'aps-environment': 'development',
+      'com.apple.developer.icloud-container-identifiers': ['iCloud.test'],
+      'com.apple.developer.ubiquity-kvstore-identifier': 'TEAM.test',
       'com.apple.security.application-groups': ['group.test'],
     },
     false,
   );
   assert.equal('aps-environment' in stripped, false);
+  assert.equal('com.apple.developer.icloud-container-identifiers' in stripped, false);
+  assert.equal('com.apple.developer.ubiquity-kvstore-identifier' in stripped, false);
   assert.deepEqual(stripped['com.apple.security.application-groups'], ['group.test']);
 
   const kept = withIosFreeSideload.stripUnsupportedFreeEntitlements(
@@ -690,4 +696,62 @@ test('GitHub Actions unsigned iOS IPA workflow uses LF and SIGPIPE-safe verifica
   assert.match(yml, /zip -qry "\$GITHUB_WORKSPACE\/EIU-TKB-unsigned\.ipa" Payload/);
   assert.match(yml, /ipa_contents\.txt/);
   assert.equal(yml.includes('grep -q'), false);
+});
+
+test('eiuPeriodToTimeRange and computeWeekGridLayout compute 2D grid, Sunday toggle, evening expansion, and overlap lanes', () => {
+  const p1 = eiuPeriodToTimeRange(1, 4);
+  assert.equal(p1.startTime, '07:30');
+  assert.equal(p1.endTime, '09:30');
+
+  const weekDates = [
+    '2026-12-28', '2026-12-29', '2026-12-30',
+    '2026-12-31', '2027-01-01', '2027-01-02', '2027-01-03',
+  ];
+  const baseSession = (id: string, date: string, start: string, end: string, isCancelled = false, isMakeup = false): ClassSession => ({
+    sessionId: id,
+    courseGroupKey: id,
+    date,
+    dayOfWeek: 2,
+    subjectCode: id,
+    subjectName: id,
+    group: '01',
+    room: 'B3.101',
+    campus: '',
+    lecturer: '',
+    startPeriod: 1,
+    periodCount: 4,
+    startTime: start,
+    endTime: end,
+    isMakeup,
+    isCancelled,
+    cancelReason: '',
+    onlineLink: '',
+  });
+
+  // Without Sunday session and today not Sunday -> 6 columns (T2..T7)
+  const layout6 = computeWeekGridLayout(
+    [
+      baseSession('A', '2026-12-28', '07:30', '09:30', true, false),
+      baseSession('B', '2026-12-28', '08:00', '10:00', false, true),
+      baseSession('C', '2026-12-29', '18:00', '20:30'),
+    ],
+    weekDates,
+    '2026-12-28',
+  );
+  assert.equal(layout6.hasSunday, false);
+  assert.equal(layout6.columns.length, 6);
+  assert.equal(layout6.endMinutes >= 21 * 60, true); // Auto-expanded past 20:30
+  assert.equal(layout6.totalActiveSessions, 2); // Cancelled excluded
+  assert.equal(layout6.columns[0].events.length, 2);
+  assert.equal(layout6.columns[0].events[0].laneCount, 2);
+  assert.equal(layout6.columns[0].events[1].laneCount, 2);
+
+  // With Sunday session -> 7 columns (T2..CN)
+  const layout7 = computeWeekGridLayout(
+    [baseSession('S', '2027-01-03', '09:00', '11:00')],
+    weekDates,
+    '2026-12-28',
+  );
+  assert.equal(layout7.hasSunday, true);
+  assert.equal(layout7.columns.length, 7);
 });

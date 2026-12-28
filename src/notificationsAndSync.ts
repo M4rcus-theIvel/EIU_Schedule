@@ -3,6 +3,12 @@ import * as Notifications from 'expo-notifications';
 import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
 import { AuthExpiredError, fetchCurrentTimetable, signOutGoogleSafely } from './eiuApi.ts';
+import { fetchOpenOfferings } from './registration/aaoRegistrationApi.ts';
+import {
+  clearVolatileRegistrationCache,
+  loadRegistrationUserState,
+  updateWatchlistItems,
+} from './registration/storage.ts';
 import {
   appendChangeHistory,
   clearAuthSession,
@@ -36,14 +42,18 @@ const CHANNEL_CHANGES = 'timetable-changes';
 const CHANNEL_MORNING = 'morning-summary';
 const MORNING_PREFIX = 'morning-';
 
-Notifications.setNotificationHandler({
-  handleNotification: async () => ({
-    shouldShowBanner: true,
-    shouldShowList: true,
-    shouldPlaySound: true,
-    shouldSetBadge: false,
-  }),
-});
+const IS_WEB = Platform.OS === 'web';
+
+if (!IS_WEB) {
+  Notifications.setNotificationHandler({
+    handleNotification: async () => ({
+      shouldShowBanner: true,
+      shouldShowList: true,
+      shouldPlaySound: true,
+      shouldSetBadge: false,
+    }),
+  });
+}
 
 let sessionEpoch = 0;
 let inFlightSync: Promise<SyncOutcome> | null = null;
@@ -64,6 +74,14 @@ export interface SyncOutcome {
 }
 
 export async function ensureNotificationSetup(requestPermission: boolean): Promise<boolean> {
+  if (IS_WEB) {
+    if (typeof window === 'undefined' || !('Notification' in window)) return false;
+    if (Notification.permission === 'granted') return true;
+    if (!requestPermission) return false;
+    const asked = await Notification.requestPermission();
+    return asked === 'granted';
+  }
+
   if (Platform.OS === 'android' && !channelsInitialized) {
     await Notifications.setNotificationChannelAsync(CHANNEL_CHANGES, {
       name: 'Thay đổi lịch học',
@@ -85,7 +103,22 @@ export async function ensureNotificationSetup(requestPermission: boolean): Promi
   return asked.granted;
 }
 
+export async function sendSeatAlertNotification(title: string, body: string): Promise<void> {
+  if (IS_WEB) {
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      try {
+        new Notification(title, { body });
+      } catch {
+        // Ignore browser notification errors
+      }
+    }
+    return;
+  }
+  await sendImmediateAlert(title, body);
+}
+
 async function sendImmediateAlert(title: string, body: string): Promise<void> {
+  if (IS_WEB) return;
   await ensureNotificationSetup(false);
   await Notifications.scheduleNotificationAsync({
     content: { title, body, sound: 'default' },
@@ -94,6 +127,16 @@ async function sendImmediateAlert(title: string, body: string): Promise<void> {
 }
 
 export async function sendTestNotification(): Promise<void> {
+  if (IS_WEB) {
+    const granted = await ensureNotificationSetup(true);
+    if (!granted) {
+      throw new Error('Trình duyệt chưa cấp quyền thông báo.');
+    }
+    new Notification('Kiểm tra thông báo EIU TKB', {
+      body: 'Thông báo hoạt động tốt trên trình duyệt!',
+    });
+    return;
+  }
   const granted = await ensureNotificationSetup(true);
   if (!granted) {
     throw new Error('Ứng dụng chưa được cấp quyền thông báo. Vui lòng bật trong Cài đặt máy.');
@@ -112,6 +155,7 @@ export async function rescheduleMorningNotifications(
   sessions: ClassSession[],
   morningTime: MorningTimeConfig,
 ): Promise<number> {
+  if (IS_WEB) return 0;
   await ensureNotificationSetup(false);
   const scheduled = await Notifications.getAllScheduledNotificationsAsync();
   await Promise.all(
@@ -211,6 +255,61 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
         await sendImmediateAlert(alert.title, alert.body);
       }
 
+      // Isolated watchlist seat check (skips network completely when watchlist is empty)
+      try {
+        const regState = await loadRegistrationUserState(expectedStudentId);
+        if (regState.watchlist.length > 0) {
+          const offerings = await fetchOpenOfferings(fetched.semesterCode);
+          const latestAfter = await loadAuthSession();
+          if (
+            startEpoch === sessionEpoch &&
+            latestAfter &&
+            latestAfter.studentId === expectedStudentId &&
+            offerings.isLiveRegistrationOpen
+          ) {
+            const byId = new Map(offerings.sections.map((s) => [s.idToHoc, s]));
+            const nowIso = new Date().toISOString();
+            const openedNow: Array<{ code: string; name: string; group: string; remaining: number }> = [];
+
+            await updateWatchlistItems(expectedStudentId, (prev) =>
+              prev.map((item) => {
+                const live = byId.get(item.idToHoc);
+                if (!live || live.remainingSeats === null) return item;
+                const prevRem = item.lastKnownRemaining ?? 0;
+                if (live.remainingSeats > 0 && prevRem <= 0) {
+                  openedNow.push({
+                    code: item.subjectCode,
+                    name: item.subjectName,
+                    group: item.group,
+                    remaining: live.remainingSeats,
+                  });
+                  return {
+                    ...item,
+                    lastKnownRemaining: live.remainingSeats,
+                    lastCheckedAt: nowIso,
+                    lastNotifiedAt: nowIso,
+                  };
+                }
+                return {
+                  ...item,
+                  lastKnownRemaining: live.remainingSeats,
+                  lastCheckedAt: nowIso,
+                };
+              }),
+            );
+
+            for (const o of openedNow) {
+              await sendSeatAlertNotification(
+                `Có chỗ trống: ${o.code} (${o.group})`,
+                `${o.name} hiện còn ${o.remaining} slot trống. Mở app để xác nhận đăng ký ngay!`,
+              );
+            }
+          }
+        }
+      } catch {
+        // Watchlist check errors must never fail timetable sync
+      }
+
       return {
         ok: true,
         cache: newCache,
@@ -257,6 +356,7 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
 }
 
 export async function registerBackgroundSyncTask(): Promise<void> {
+  if (IS_WEB) return;
   try {
     const isRegistered = await TaskManager.isTaskRegisteredAsync(EIU_TIMETABLE_BACKGROUND_SYNC);
     if (!isRegistered) {
@@ -271,37 +371,43 @@ export async function registerBackgroundSyncTask(): Promise<void> {
 
 export async function logoutAndCleanup(): Promise<void> {
   bumpSessionEpoch();
-  try {
-    const isRegistered = await TaskManager.isTaskRegisteredAsync(EIU_TIMETABLE_BACKGROUND_SYNC);
-    if (isRegistered) {
-      await BackgroundTask.unregisterTaskAsync(EIU_TIMETABLE_BACKGROUND_SYNC);
+  if (!IS_WEB) {
+    try {
+      const isRegistered = await TaskManager.isTaskRegisteredAsync(EIU_TIMETABLE_BACKGROUND_SYNC);
+      if (isRegistered) {
+        await BackgroundTask.unregisterTaskAsync(EIU_TIMETABLE_BACKGROUND_SYNC);
+      }
+    } catch {
+      // Ignore when task wasn't registered (e.g. Expo Go)
     }
-  } catch {
-    // Ignore when task wasn't registered (e.g. Expo Go)
+    try {
+      await Notifications.cancelAllScheduledNotificationsAsync();
+    } catch {
+      // Ignore notification cancellation errors in unsupported environments
+    }
   }
   await signOutGoogleSafely();
-  try {
-    await Notifications.cancelAllScheduledNotificationsAsync();
-  } catch {
-    // Ignore notification cancellation errors in unsupported environments
-  }
+  // Preserve studentId-scoped Audit, custom templates, waivers, draft plans, and watchlist across token expiry / logout
   await Promise.all([
     clearAuthSession(),
     wipeSavedPassword(),
     clearCachedTimetable(),
     clearChangeHistory(),
+    clearVolatileRegistrationCache(),
     setAuthExpiredNotified(false),
   ]);
 }
 
-// Register task executor at top-level module scope so cold background wakeups find it
-TaskManager.defineTask(EIU_TIMETABLE_BACKGROUND_SYNC, async () => {
-  try {
-    const outcome = await syncTimetable({ isBackground: true });
-    return outcome.ok || outcome.authExpired
-      ? BackgroundTask.BackgroundTaskResult.Success
-      : BackgroundTask.BackgroundTaskResult.Failed;
-  } catch {
-    return BackgroundTask.BackgroundTaskResult.Failed;
-  }
-});
+// Register task executor at top-level module scope on native so cold background wakeups find it
+if (!IS_WEB) {
+  TaskManager.defineTask(EIU_TIMETABLE_BACKGROUND_SYNC, async () => {
+    try {
+      const outcome = await syncTimetable({ isBackground: true });
+      return outcome.ok || outcome.authExpired
+        ? BackgroundTask.BackgroundTaskResult.Success
+        : BackgroundTask.BackgroundTaskResult.Failed;
+    } catch {
+      return BackgroundTask.BackgroundTaskResult.Failed;
+    }
+  });
+}

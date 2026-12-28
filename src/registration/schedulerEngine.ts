@@ -1,0 +1,439 @@
+import { normalizeCourseCode } from './builtInAuditPresets.ts';
+import {
+  doMeetingsConflict,
+  doSectionsConflict,
+  getMeetingPeriods,
+} from './scheduleParser.ts';
+import type {
+  OpenCourseSection,
+  ReconciledAudit,
+  ReconciledCourse,
+  RecommendedSchedule,
+  SchedulerPreferences,
+  TimeSlotCell,
+} from './types.ts';
+
+function slotKey(dayOfWeek: number, period: number): string {
+  return `${dayOfWeek}:${period}`;
+}
+
+export function sectionHitsAnyBusySlot(
+  section: OpenCourseSection,
+  busySet: Set<string>,
+): boolean {
+  if (busySet.size === 0) return false;
+  for (const m of section.meetings) {
+    for (const p of getMeetingPeriods(m)) {
+      if (busySet.has(slotKey(m.dayOfWeek, p))) return true;
+    }
+  }
+  return false;
+}
+
+export function sectionFitsAllowedSlots(
+  section: OpenCourseSection,
+  allowedSet: Set<string>,
+): boolean {
+  if (section.meetings.length === 0) return false;
+  if (allowedSet.size === 0) return true;
+  for (const m of section.meetings) {
+    for (const p of getMeetingPeriods(m)) {
+      if (!allowedSet.has(slotKey(m.dayOfWeek, p))) return false;
+    }
+  }
+  return true;
+}
+
+export function findSectionsFittingTimeFilter(params: {
+  openSections: OpenCourseSection[];
+  selectedSlots: TimeSlotCell[];
+  existingSections?: OpenCourseSection[];
+  audit?: ReconciledAudit | null;
+  onlyAuditRemaining?: boolean;
+  onlyAvailableSeats?: boolean;
+  lecturerQuery?: string;
+}): OpenCourseSection[] {
+  const {
+    openSections,
+    selectedSlots,
+    existingSections = [],
+    audit,
+    onlyAuditRemaining = false,
+    onlyAvailableSeats = false,
+    lecturerQuery = '',
+  } = params;
+
+  const allowedSet = new Set(selectedSlots.map((c) => slotKey(c.dayOfWeek, c.period)));
+  const q = lecturerQuery.trim().toLowerCase();
+
+  const auditStatusByCode = new Map<string, ReconciledCourse>();
+  if (audit) {
+    for (const c of audit.allCourses) {
+      auditStatusByCode.set(normalizeCourseCode(c.row.code), c);
+    }
+  }
+
+  return openSections.filter((sec) => {
+    if (onlyAvailableSeats && sec.remainingSeats !== null && sec.remainingSeats <= 0) {
+      return false;
+    }
+    if (q) {
+      const hitLecturer = sec.lecturers.some((gv) => gv.toLowerCase().includes(q));
+      const hitCourse =
+        sec.subjectCode.toLowerCase().includes(q) ||
+        sec.subjectName.toLowerCase().includes(q);
+      if (!hitLecturer && !hitCourse) return false;
+    }
+    if (onlyAuditRemaining && audit) {
+      const rec = auditStatusByCode.get(normalizeCourseCode(sec.normalizedCode));
+      if (!rec) return false;
+      if (rec.status !== 'eligible_open' && rec.status !== 'failed_retake') {
+        return false;
+      }
+    }
+    if (allowedSet.size > 0 && !sectionFitsAllowedSlots(sec, allowedSet)) {
+      return false;
+    }
+    for (const fixed of existingSections) {
+      if (fixed.normalizedCode === sec.normalizedCode) return false;
+      if (doSectionsConflict(fixed, sec)) return false;
+    }
+    return true;
+  });
+}
+
+function sectionTimeSignature(sec: OpenCourseSection): string {
+  return [...sec.meetings]
+    .map((m) => `${m.dayOfWeek}-${m.startMinutes}-${m.endMinutes}`)
+    .sort()
+    .join('|');
+}
+
+function computeScheduleMetrics(
+  chosen: OpenCourseSection[],
+  courseMeta: Map<string, ReconciledCourse>,
+  prefs: SchedulerPreferences,
+): {
+  freeWeekdays: number;
+  totalGapPeriods: number;
+  score: number;
+  tags: string[];
+  reasons: string[];
+} {
+  const byDay = new Map<number, Array<{ start: number; end: number }>>();
+  let earliestPenalty = 0;
+  let shiftBonus = 0;
+  let lecturerBonus = 0;
+  let unlockBonus = 0;
+  let priorityBonus = 0;
+
+  const prefLects = prefs.preferredLecturers.map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const avoidLects = prefs.avoidedLecturers.map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+  for (const sec of chosen) {
+    const rec = courseMeta.get(normalizeCourseCode(sec.normalizedCode));
+    if (rec) {
+      if (rec.status === 'failed_retake') priorityBonus += 25;
+      else if (rec.blockKind === 'mandatory') priorityBonus += 12;
+      if (prefs.prioritizeUnlocks) {
+        unlockBonus += rec.row.transitiveUnlockCount * 6;
+      }
+    }
+
+    const lectLower = sec.lecturers.map((g) => g.toLowerCase());
+    if (prefLects.some((p) => lectLower.some((g) => g.includes(p)))) {
+      lecturerBonus += 18;
+    }
+    if (avoidLects.some((a) => lectLower.some((g) => g.includes(a)))) {
+      lecturerBonus -= 40;
+    }
+
+    for (const m of sec.meetings) {
+      const list = byDay.get(m.dayOfWeek) ?? [];
+      list.push({ start: m.startMinutes, end: m.endMinutes });
+      byDay.set(m.dayOfWeek, list);
+
+      if (prefs.shiftPreference === 'morning') {
+        shiftBonus += m.endMinutes <= 12 * 60 + 30 ? 8 : -10;
+      } else if (prefs.shiftPreference === 'afternoon') {
+        shiftBonus += m.startMinutes >= 12 * 60 + 30 ? 8 : -10;
+      } else if (prefs.shiftPreference === 'avoid_early') {
+        if (m.startMinutes < 8 * 60 + 30) earliestPenalty += 12;
+      }
+    }
+  }
+
+  // Count free weekdays across Mon..Sat (2..7)
+  let usedWeekdays = 0;
+  for (let dow = 2; dow <= 7; dow++) {
+    if ((byDay.get(dow)?.length ?? 0) > 0) usedWeekdays += 1;
+  }
+  const freeWeekdays = Math.max(0, 6 - usedWeekdays);
+
+  // Intra-day gap periods (30-min units)
+  let totalGapPeriods = 0;
+  for (const intervals of byDay.values()) {
+    const sorted = [...intervals].sort((a, b) => a.start - b.start);
+    for (let i = 1; i < sorted.length; i++) {
+      const gapMin = sorted[i].start - sorted[i - 1].end;
+      if (gapMin > 0) {
+        totalGapPeriods += Math.round(gapMin / 30);
+      }
+    }
+  }
+
+  const freeDayScore = prefs.preferFreeDays ? freeWeekdays * 35 : freeWeekdays * 5;
+  const gapPenalty = prefs.minimizeGaps ? totalGapPeriods * 3.5 : 0;
+  const totalCredits = chosen.reduce((s, x) => s + x.credits, 0);
+  const creditScore = totalCredits * 1.5;
+
+  const score = Math.round(
+    (freeDayScore + priorityBonus + unlockBonus + lecturerBonus + shiftBonus + creditScore - gapPenalty - earliestPenalty) *
+      10,
+  ) / 10;
+
+  const tags: string[] = [];
+  const reasons: string[] = [];
+  if (freeWeekdays >= 2) {
+    tags.push(`Nghỉ ${freeWeekdays} ngày/tuần`);
+    reasons.push(`Tối ưu gom lịch giúp có ${freeWeekdays} ngày nghỉ trọn vẹn (T2–T7).`);
+  }
+  if (totalGapPeriods === 0) {
+    tags.push('Không chờ trống');
+    reasons.push('Các ca học liền mạch, không có tiết trống ngồi chờ giữa ngày.');
+  } else {
+    tags.push(`${Math.round(totalGapPeriods * 0.5 * 10) / 10}h chờ`);
+  }
+  if (unlockBonus > 0) {
+    tags.push('Mở đường tiên quyết');
+    reasons.push('Ưu tiên các môn giúp mở khóa nhiều môn học kỳ tiếp theo.');
+  }
+  if (lecturerBonus > 0) {
+    tags.push('Có GV ưu tiên');
+    reasons.push('Bao gồm lớp của giảng viên bạn ưu tiên.');
+  }
+
+  return { freeWeekdays, totalGapPeriods, score, tags, reasons };
+}
+
+function satisfiesCoreqs(chosen: OpenCourseSection[], courseMeta: Map<string, ReconciledCourse>): boolean {
+  const chosenCodes = new Set(chosen.map((s) => normalizeCourseCode(s.normalizedCode)));
+  for (const sec of chosen) {
+    const rec = courseMeta.get(normalizeCourseCode(sec.normalizedCode));
+    if (!rec) continue;
+    for (const atom of rec.row.prerequisites) {
+      if (atom.kind !== 'coreq') continue;
+      // Only enforce if the co-req itself is neither passed nor already in progress (blocked_prereq would already be filtered)
+      const satisfied = atom.anyOf.some((code) => chosenCodes.has(normalizeCourseCode(code)));
+      if (!satisfied && rec.blockedReasons.length > 0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * 2-stage Branch-and-Bound Auto-Scheduler with equivalence pruning, node/time budgets,
+ * and automatic Backup Section attachment per course.
+ */
+export function generateRecommendedSchedules(params: {
+  audit: ReconciledAudit | null;
+  openSections: OpenCourseSection[];
+  preferences: SchedulerPreferences;
+  maxResults?: number;
+  maxNodes?: number;
+  maxTimeMs?: number;
+}): RecommendedSchedule[] {
+  const {
+    audit,
+    openSections,
+    preferences,
+    maxResults = 5,
+    maxNodes = 4000,
+    maxTimeMs = 150,
+  } = params;
+
+  const busySet = new Set(preferences.busySlots.map((c) => slotKey(c.dayOfWeek, c.period)));
+  const pinnedSet = new Set(preferences.pinnedCourseCodes.map((c) => normalizeCourseCode(c)).filter(Boolean));
+  const excludedSet = new Set(preferences.excludedCourseCodes.map((c) => normalizeCourseCode(c)).filter(Boolean));
+  const avoidLects = preferences.avoidedLecturers.map((s) => s.trim().toLowerCase()).filter(Boolean);
+
+  const courseMeta = new Map<string, ReconciledCourse>();
+  if (audit) {
+    for (const c of audit.allCourses) {
+      courseMeta.set(normalizeCourseCode(c.row.code), c);
+    }
+  }
+
+  // Group eligible sections by normalized course code
+  const rawSectionsByCourse = new Map<string, OpenCourseSection[]>();
+  for (const sec of openSections) {
+    const code = normalizeCourseCode(sec.normalizedCode || sec.subjectCode);
+    if (!code || excludedSet.has(code)) continue;
+    if (preferences.onlyAvailableSeats && sec.remainingSeats !== null && sec.remainingSeats <= 0) {
+      continue;
+    }
+    if (avoidLects.length > 0 && sec.lecturers.some((g) => avoidLects.some((a) => g.toLowerCase().includes(a)))) {
+      continue;
+    }
+    if (sectionHitsAnyBusySlot(sec, busySet)) continue;
+
+    if (!pinnedSet.has(code) && audit) {
+      const rec = courseMeta.get(code);
+      if (!rec) continue;
+      if (rec.status !== 'eligible_open' && rec.status !== 'failed_retake') continue;
+    }
+
+    const list = rawSectionsByCourse.get(code) ?? [];
+    list.push(sec);
+    rawSectionsByCourse.set(code, list);
+  }
+
+  // Build candidate courses ordered: pinned first -> retake -> mandatory -> unlock count
+  const candidateCodes = [...rawSectionsByCourse.keys()].sort((a, b) => {
+    const aPin = pinnedSet.has(a) ? 1 : 0;
+    const bPin = pinnedSet.has(b) ? 1 : 0;
+    if (aPin !== bPin) return bPin - aPin;
+    const ra = courseMeta.get(a);
+    const rb = courseMeta.get(b);
+    const aRetake = ra?.status === 'failed_retake' ? 1 : 0;
+    const bRetake = rb?.status === 'failed_retake' ? 1 : 0;
+    if (aRetake !== bRetake) return bRetake - aRetake;
+    const aMand = ra?.blockKind === 'mandatory' ? 1 : 0;
+    const bMand = rb?.blockKind === 'mandatory' ? 1 : 0;
+    if (aMand !== bMand) return bMand - aMand;
+    const uDiff = (rb?.row.transitiveUnlockCount ?? 0) - (ra?.row.transitiveUnlockCount ?? 0);
+    if (uDiff !== 0) return uDiff;
+    return a.localeCompare(b);
+  });
+
+  // Cap optional pool to keep branch-and-bound responsive
+  const pinnedList = candidateCodes.filter((c) => pinnedSet.has(c));
+  const optionalList = candidateCodes.filter((c) => !pinnedSet.has(c)).slice(0, 12);
+  const poolCodes = [...pinnedList, ...optionalList];
+
+  if (poolCodes.length === 0) return [];
+
+  // Equivalence-class deduplication per course (pick best representative per time signature)
+  const representativesByCourse = new Map<string, OpenCourseSection[]>();
+  for (const code of poolCodes) {
+    const allForCourse = rawSectionsByCourse.get(code) ?? [];
+    const bySig = new Map<string, OpenCourseSection>();
+    for (const sec of allForCourse) {
+      const sig = sectionTimeSignature(sec);
+      const prev = bySig.get(sig);
+      if (!prev || (sec.remainingSeats ?? 999) > (prev.remainingSeats ?? 999)) {
+        bySig.set(sig, sec);
+      }
+    }
+    representativesByCourse.set(code, [...bySig.values()]);
+  }
+
+  const minCredits = Math.max(0, preferences.minCredits);
+  const maxCredits = Math.max(minCredits, preferences.maxCredits);
+
+  const startedAt = Date.now();
+  let expandedNodes = 0;
+  const solutions: RecommendedSchedule[] = [];
+  const seenSignatures = new Set<string>();
+
+  const hasConflict = (chosen: OpenCourseSection[], candidate: OpenCourseSection): boolean => {
+    for (const c of chosen) {
+      if (c.meetings.length === 0 || candidate.meetings.length === 0) continue;
+      for (const ma of c.meetings) {
+        for (const mb of candidate.meetings) {
+          if (doMeetingsConflict(ma, mb)) return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const maybeRecord = (chosen: OpenCourseSection[], credits: number) => {
+    if (chosen.length === 0) return;
+    if (credits < minCredits || credits > maxCredits) return;
+    // All pinned courses that actually had open sections must be included
+    for (const p of pinnedList) {
+      if (!chosen.some((s) => normalizeCourseCode(s.normalizedCode) === p)) return;
+    }
+    if (!satisfiesCoreqs(chosen, courseMeta)) return;
+
+    const sig = [...chosen]
+      .map((s) => `${s.normalizedCode}:${sectionTimeSignature(s)}`)
+      .sort()
+      .join(';;');
+    if (seenSignatures.has(sig)) return;
+    seenSignatures.add(sig);
+
+    const metrics = computeScheduleMetrics(chosen, courseMeta, preferences);
+
+    // Attach up to 3 compatible backup sections per course
+    const backups: Record<string, OpenCourseSection[]> = {};
+    for (const sec of chosen) {
+      const others = chosen.filter((x) => x.idToHoc !== sec.idToHoc);
+      const candidates = (rawSectionsByCourse.get(normalizeCourseCode(sec.normalizedCode)) ?? [])
+        .filter((alt) => alt.idToHoc !== sec.idToHoc)
+        .filter((alt) => !others.some((o) => doSectionsConflict(o, alt)))
+        .sort((a, b) => (b.remainingSeats ?? -1) - (a.remainingSeats ?? -1))
+        .slice(0, 3);
+      if (candidates.length > 0) {
+        backups[sec.normalizedCode] = candidates;
+      }
+    }
+
+    solutions.push({
+      id: `sched-${solutions.length + 1}`,
+      sections: chosen.slice(),
+      backupSectionsByCourse: backups,
+      totalCredits: credits,
+      freeWeekdays: metrics.freeWeekdays,
+      totalGapPeriods: metrics.totalGapPeriods,
+      score: metrics.score,
+      tags: metrics.tags,
+      reasons: metrics.reasons,
+    });
+  };
+
+  const dfs = (idx: number, chosen: OpenCourseSection[], credits: number) => {
+    expandedNodes += 1;
+    if (expandedNodes > maxNodes || Date.now() - startedAt > maxTimeMs) return;
+
+    if (idx === poolCodes.length) {
+      maybeRecord(chosen, credits);
+      return;
+    }
+
+    const code = poolCodes[idx];
+    const isPinned = pinnedSet.has(code);
+    const reps = representativesByCourse.get(code) ?? [];
+
+    // Early record when credits already satisfy target window and no pinned courses remain
+    if (idx >= pinnedList.length && credits >= minCredits && credits <= maxCredits) {
+      maybeRecord(chosen, credits);
+    }
+
+    // Try picking a section for this course if it fits within maxCredits
+    for (const sec of reps) {
+      const nextCredits = credits + sec.credits;
+      if (nextCredits > maxCredits) continue;
+      if (hasConflict(chosen, sec)) continue;
+      chosen.push(sec);
+      dfs(idx + 1, chosen, nextCredits);
+      chosen.pop();
+      if (expandedNodes > maxNodes || Date.now() - startedAt > maxTimeMs) return;
+    }
+
+    // Option to skip course (allowed only when not pinned)
+    if (!isPinned) {
+      dfs(idx + 1, chosen, credits);
+    }
+  };
+
+  dfs(0, [], 0);
+
+  return solutions
+    .sort((a, b) => b.score - a.score)
+    .slice(0, maxResults)
+    .map((s, i) => ({ ...s, id: `rec-${i + 1}` }));
+}

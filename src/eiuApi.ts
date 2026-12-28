@@ -1,5 +1,16 @@
-import { GoogleSignin, isSuccessResponse, statusCodes } from '@react-native-google-signin/google-signin';
 import { Platform } from 'react-native';
+import {
+  ensureGoogleSigninConfigured,
+  isGoogleSignInConfigured,
+  signInInteractiveForAccessToken,
+  signInSilentlyForAccessToken,
+  signOutGoogleSafely,
+} from './googleAuth';
+import {
+  GoogleAudienceRejectedError,
+  GoogleCancelledError,
+  GoogleNotConfiguredError,
+} from './googleAuthErrors';
 import {
   clearAuthSession,
   loadAuthSession,
@@ -28,68 +39,27 @@ import type {
   EiuTimetableData,
 } from './types.ts';
 
-export const EIU_BASE_URL = 'https://aao.eiu.edu.vn';
-export const EIU_FORGET_PASS_URL = 'https://aao.eiu.edu.vn/#/forgetpass';
+export const EIU_PORTAL_ORIGIN = 'https://aao.eiu.edu.vn';
+export const EIU_BASE_URL = EIU_PORTAL_ORIGIN;
+export const EIU_API_BASE_URL = Platform.OS === 'web' ? '/eiu-proxy' : EIU_PORTAL_ORIGIN;
+export const EIU_FORGET_PASS_URL = `${EIU_PORTAL_ORIGIN}/#/forgetpass`;
 
-const LOGIN_ENDPOINT = `${EIU_BASE_URL}/api/auth/login`;
-const GOOGLE_WEB_CLIENT_ID = (process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || '').trim();
-const GOOGLE_IOS_CLIENT_ID = (process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || '').trim();
+const LOGIN_ENDPOINT = `${EIU_API_BASE_URL}/api/auth/login`;
 
-let googleConfigured = false;
+export {
+  GoogleAudienceRejectedError,
+  GoogleCancelledError,
+  GoogleNotConfiguredError,
+  ensureGoogleSigninConfigured,
+  isGoogleSignInConfigured,
+  signOutGoogleSafely,
+};
 
 export class AuthExpiredError extends Error {
   constructor(message = 'Phiên đăng nhập EIU đã hết hạn. Vui lòng đăng nhập lại.') {
     super(message);
     this.name = 'AuthExpiredError';
   }
-}
-
-export class GoogleNotConfiguredError extends Error {
-  constructor() {
-    super('Chưa cấu hình Google Client ID cho ứng dụng.');
-    this.name = 'GoogleNotConfiguredError';
-  }
-}
-
-export class GoogleCancelledError extends Error {
-  constructor() {
-    super('Đã hủy đăng nhập Google.');
-    this.name = 'GoogleCancelledError';
-  }
-}
-
-export class GoogleAudienceRejectedError extends Error {
-  constructor(detail?: string) {
-    super(
-      detail ||
-        'Cổng EIU từ chối token Google từ ứng dụng bên thứ ba. Bạn hãy đặt mật khẩu AAO qua email @eiu.edu.vn để đăng nhập ổn định.',
-    );
-    this.name = 'GoogleAudienceRejectedError';
-  }
-}
-
-export function isGoogleSignInConfigured(): boolean {
-  if (Platform.OS === 'ios') {
-    return Boolean(GOOGLE_IOS_CLIENT_ID);
-  }
-  return Boolean(GOOGLE_WEB_CLIENT_ID);
-}
-
-/**
- * Configures native Google Sign-In at module level so headless background wakeups
- * can call signInSilently() without depending on App.tsx mounting.
- */
-export function ensureGoogleSigninConfigured(): boolean {
-  if (!isGoogleSignInConfigured()) return false;
-  if (!googleConfigured) {
-    GoogleSignin.configure({
-      webClientId: GOOGLE_WEB_CLIENT_ID || undefined,
-      iosClientId: GOOGLE_IOS_CLIENT_ID || undefined,
-      scopes: ['openid', 'https://www.googleapis.com/auth/userinfo.email'],
-    });
-    googleConfigured = true;
-  }
-  return true;
 }
 
 function encodeFormBody(fields: Record<string, string>): string {
@@ -140,7 +110,7 @@ export async function loginWithPassword(
     grant_type: 'password',
     username: cleanUser,
     password,
-    uri: `${EIU_BASE_URL}/#/home`,
+    uri: `${EIU_PORTAL_ORIGIN}/#/home`,
     vaitro: '',
     mgr: '1',
   });
@@ -167,7 +137,7 @@ async function exchangeGoogleAccessToken(googleAccessToken: string): Promise<Aut
     grant_type: 'password',
     username: 'user@gw',
     password: googleAccessToken,
-    uri: `${EIU_BASE_URL}/#/home`,
+    uri: `${EIU_PORTAL_ORIGIN}/#/home`,
     vaitro: '',
     mgr: '1',
   });
@@ -183,52 +153,8 @@ async function exchangeGoogleAccessToken(googleAccessToken: string): Promise<Aut
 }
 
 export async function loginWithGoogleInteractive(): Promise<AuthSession> {
-  if (!ensureGoogleSigninConfigured()) {
-    throw new GoogleNotConfiguredError();
-  }
-  try {
-    if (Platform.OS === 'android') {
-      await GoogleSignin.hasPlayServices({ showPlayServicesUpdateDialog: true });
-    }
-    const response = await GoogleSignin.signIn();
-    if (!isSuccessResponse(response)) {
-      throw new GoogleCancelledError();
-    }
-    const tokens = await GoogleSignin.getTokens();
-    if (!tokens.accessToken) {
-      throw new Error('Không lấy được Google accessToken.');
-    }
-    return await exchangeGoogleAccessToken(tokens.accessToken);
-  } catch (err: unknown) {
-    if (
-      err instanceof GoogleNotConfiguredError ||
-      err instanceof GoogleCancelledError ||
-      err instanceof GoogleAudienceRejectedError
-    ) {
-      throw err;
-    }
-    const maybeCode = (err as { code?: string })?.code;
-    const maybeMessage = err instanceof Error ? err.message : '';
-    if (maybeCode === statusCodes.SIGN_IN_CANCELLED) {
-      throw new GoogleCancelledError();
-    }
-    if (maybeCode === '10' || maybeMessage.includes('DEVELOPER_ERROR')) {
-      throw new Error(
-        'Lỗi cấu hình Google OAuth (DEVELOPER_ERROR): kiểm tra SHA-1 keystore EAS & Android Client ID cho package vn.edu.eiu.tkb trong Google Cloud Console.',
-      );
-    }
-    throw err instanceof Error ? err : new Error('Đăng nhập Google thất bại.');
-  }
-}
-
-export async function signOutGoogleSafely(): Promise<void> {
-  try {
-    if (ensureGoogleSigninConfigured()) {
-      await GoogleSignin.signOut();
-    }
-  } catch {
-    // Ignore sign-out errors if user logged in via password or had no cached Google session
-  }
+  const accessToken = await signInInteractiveForAccessToken();
+  return exchangeGoogleAccessToken(accessToken);
 }
 
 function isTokenExpiredPayload(status: number, body: EiuApiEnvelope<unknown>): boolean {
@@ -267,7 +193,7 @@ async function renewSession(current: AuthSession): Promise<AuthSession> {
         grant_type: 'password',
         username: creds.username,
         password: creds.password,
-        uri: `${EIU_BASE_URL}/#/home`,
+        uri: `${EIU_PORTAL_ORIGIN}/#/home`,
         vaitro: '',
         mgr: '1',
       });
@@ -288,10 +214,9 @@ async function renewSession(current: AuthSession): Promise<AuthSession> {
   // 3. Fallback: silent native Google re-auth
   if (current.authMethod === 'google' && ensureGoogleSigninConfigured()) {
     try {
-      await GoogleSignin.signInSilently();
-      const tokens = await GoogleSignin.getTokens();
-      if (tokens.accessToken) {
-        return await exchangeGoogleAccessToken(tokens.accessToken);
+      const accessToken = await signInSilentlyForAccessToken();
+      if (accessToken) {
+        return await exchangeGoogleAccessToken(accessToken);
       }
     } catch {
       throw new AuthExpiredError();
@@ -310,16 +235,17 @@ export async function authenticatedPost<T>(
     throw new AuthExpiredError('Chưa đăng nhập tài khoản EIU.');
   }
 
-  const fullUrl = `${EIU_BASE_URL}${apiPath}`;
+  const fullUrl = `${EIU_API_BASE_URL}${apiPath}`;
+  const isRawString = typeof body === 'string';
   const send = async (sess: AuthSession): Promise<{ status: number; json: EiuApiEnvelope<T> }> => {
     const headers = {
       Accept: 'application/json, text/plain, */*',
-      'Content-Type': 'application/json',
+      'Content-Type': isRawString ? 'text/plain' : 'application/json',
       Authorization: `Bearer ${sess.accessToken}`,
       idpc: resolveEffectiveIdpc(sess),
       ua: generateUaHeader(fullUrl),
     };
-    const serializedBody = typeof body === 'string' ? body : JSON.stringify(body);
+    const serializedBody = isRawString ? body : JSON.stringify(body);
     let res: Response;
     try {
       res = await fetch(fullUrl, {

@@ -1,0 +1,92 @@
+import { GoogleSignin, isSuccessResponse, statusCodes } from '@react-native-google-signin/google-signin';
+import { Platform } from 'react-native';
+import {
+  GoogleAudienceRejectedError,
+  GoogleCancelledError,
+  GoogleNotConfiguredError,
+} from './googleAuthErrors';
+
+const GOOGLE_WEB_CLIENT_ID = (process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || '').trim();
+const GOOGLE_IOS_CLIENT_ID = (process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || '').trim();
+
+let googleConfigured = false;
+
+export function isGoogleSignInConfigured(): boolean {
+  if (Platform.OS === 'ios') {
+    return Boolean(GOOGLE_IOS_CLIENT_ID);
+  }
+  return Boolean(GOOGLE_WEB_CLIENT_ID);
+}
+
+/**
+ * Configures native Google Sign-In at module level so headless background wakeups
+ * can call signInSilently() without depending on App.tsx mounting.
+ */
+export function ensureGoogleSigninConfigured(): boolean {
+  if (!isGoogleSignInConfigured()) return false;
+  if (!googleConfigured) {
+    GoogleSignin.configure({
+      webClientId: GOOGLE_WEB_CLIENT_ID || undefined,
+      iosClientId: GOOGLE_IOS_CLIENT_ID || undefined,
+      scopes: ['openid', 'https://www.googleapis.com/auth/userinfo.email'],
+    });
+    googleConfigured = true;
+  }
+  return true;
+}
+
+export async function signInInteractiveForAccessToken(): Promise<string> {
+  if (!ensureGoogleSigninConfigured()) {
+    throw new GoogleNotConfiguredError();
+  }
+  try {
+    if (Platform.OS === 'android') {
+      await GoogleSignin.hasPlayServices({ showPlayServicesUpdateDialog: true });
+    }
+    const response = await GoogleSignin.signIn();
+    if (!isSuccessResponse(response)) {
+      throw new GoogleCancelledError();
+    }
+    const tokens = await GoogleSignin.getTokens();
+    if (!tokens.accessToken) {
+      throw new Error('Không lấy được Google accessToken.');
+    }
+    return tokens.accessToken;
+  } catch (err: unknown) {
+    if (
+      err instanceof GoogleNotConfiguredError ||
+      err instanceof GoogleCancelledError ||
+      err instanceof GoogleAudienceRejectedError
+    ) {
+      throw err;
+    }
+    const maybeCode = (err as { code?: string })?.code;
+    const maybeMessage = err instanceof Error ? err.message : '';
+    if (maybeCode === statusCodes.SIGN_IN_CANCELLED) {
+      throw new GoogleCancelledError();
+    }
+    if (maybeCode === '10' || maybeMessage.includes('DEVELOPER_ERROR')) {
+      throw new Error(
+        'Lỗi cấu hình Google OAuth (DEVELOPER_ERROR): kiểm tra SHA-1 keystore EAS & Android Client ID cho package vn.edu.eiu.tkb trong Google Cloud Console.',
+      );
+    }
+    throw err instanceof Error ? err : new Error('Đăng nhập Google thất bại.');
+  }
+}
+
+export async function signInSilentlyForAccessToken(): Promise<string | null> {
+  if (!ensureGoogleSigninConfigured()) return null;
+  await GoogleSignin.signInSilently();
+  const tokens = await GoogleSignin.getTokens();
+  return tokens.accessToken || null;
+}
+
+export async function signOutGoogleSafely(): Promise<void> {
+  try {
+    if (ensureGoogleSigninConfigured()) {
+      await GoogleSignin.signOut();
+    }
+  } catch {
+    // Ignore sign-out errors if user logged in via password or had no cached Google session
+  }
+}
