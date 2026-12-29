@@ -14,6 +14,7 @@ import { AuthExpiredError } from '../../eiuApi.ts';
 import {
   ensureNotificationSetup,
   sendSeatAlertNotification,
+  type GradesSyncOutcome,
 } from '../../notificationsAndSync.ts';
 import {
   fetchOpenOfferings,
@@ -83,6 +84,9 @@ interface RegistrationHubViewProps {
   studentName: string;
   currentSessions: ClassSession[];
   currentSemesterCode?: number | null;
+  externalGrades?: EiuGradesData | null;
+  gradesLastSyncedAt?: string | null;
+  onSyncGrades?: () => Promise<GradesSyncOutcome>;
   onAuthExpired?: () => void;
   onRefreshMainTimetable: () => Promise<void>;
 }
@@ -100,6 +104,9 @@ export function RegistrationHubView({
   studentName,
   currentSessions,
   currentSemesterCode = null,
+  externalGrades = null,
+  gradesLastSyncedAt = null,
+  onSyncGrades,
   onAuthExpired,
   onRefreshMainTimetable,
 }: RegistrationHubViewProps) {
@@ -168,12 +175,37 @@ export function RegistrationHubView({
     [studentId],
   );
 
-  const syncAcademicData = useCallback(async () => {
+  const effectiveGrades = externalGrades ?? grades;
+
+  const syncAcademicData = useCallback(async (isInitialMount = false) => {
     setSyncing(true);
     setSyncError('');
     try {
+      const recentExternalSync =
+        isInitialMount &&
+        Boolean(externalGrades) &&
+        Boolean(gradesLastSyncedAt) &&
+        Date.now() - new Date(gradesLastSyncedAt ?? '').getTime() < 60_000;
+
+      const gradesPromise: Promise<EiuGradesData | null> | null = onSyncGrades
+        ? recentExternalSync
+          ? null
+          : onSyncGrades().then((outcome) => {
+              if (outcome.authExpired) {
+                throw new AuthExpiredError(outcome.error);
+              }
+              if (outcome.ok && outcome.cache) {
+                return outcome.cache.data;
+              }
+              if (outcome.error) {
+                throw new Error(outcome.error);
+              }
+              return null;
+            })
+        : fetchStudentGrades();
+
       const [gradesRes, ctdtRes, offerRes, regRes] = await Promise.allSettled([
-        fetchStudentGrades(),
+        gradesPromise ?? Promise.resolve(externalGrades),
         fetchStudentCtdt(),
         fetchOpenOfferings(),
         fetchRegisteredSections(),
@@ -181,12 +213,14 @@ export function RegistrationHubView({
 
       if (!mountedRef.current) return;
 
-      const nextGrades = gradesRes.status === 'fulfilled' ? gradesRes.value : grades;
+      const fulfilledGrades =
+        gradesRes.status === 'fulfilled' && gradesRes.value !== null ? gradesRes.value : null;
+      const nextGrades = fulfilledGrades ?? effectiveGrades;
       const nextCtdt = ctdtRes.status === 'fulfilled' ? ctdtRes.value : ctdt;
       const nextOfferings = offerRes.status === 'fulfilled' ? offerRes.value : offerings;
       const nextRegistered = regRes.status === 'fulfilled' ? regRes.value.sections : registeredSections;
 
-      if (gradesRes.status === 'fulfilled') setGrades(gradesRes.value);
+      if (fulfilledGrades) setGrades(fulfilledGrades);
       if (ctdtRes.status === 'fulfilled') setCtdt(ctdtRes.value);
       if (offerRes.status === 'fulfilled') setOfferings(offerRes.value);
       if (regRes.status === 'fulfilled') setRegisteredSections(regRes.value.sections);
@@ -217,7 +251,7 @@ export function RegistrationHubView({
     } finally {
       if (mountedRef.current) setSyncing(false);
     }
-  }, [studentId, grades, ctdt, offerings, registeredSections]);
+  }, [studentId, effectiveGrades, externalGrades, gradesLastSyncedAt, onSyncGrades, onAuthExpired, ctdt, offerings, registeredSections]);
 
   // Initial load from local storage + background refresh
   useEffect(() => {
@@ -232,12 +266,14 @@ export function RegistrationHubView({
       setUserState(storedState);
       setCustomTemplates(storedTemplates);
       if (cached) {
-        setGrades(cached.grades);
+        if (!externalGrades) {
+          setGrades(cached.grades);
+        }
         setCtdt(cached.ctdt);
         setOfferings(cached.offerings);
       }
       setLoading(false);
-      void syncAcademicData();
+      void syncAcademicData(true);
     })();
     return () => {
       active = false;
@@ -333,7 +369,7 @@ export function RegistrationHubView({
     if (!activeProgram) return null;
     return reconcileAudit({
       program: activeProgram,
-      grades,
+      grades: effectiveGrades,
       currentSessions,
       registeredCourseCodes: activeRegisteredCourseCodes,
       openSections: offerings?.sections ?? [],
@@ -345,7 +381,7 @@ export function RegistrationHubView({
     });
   }, [
     activeProgram,
-    grades,
+    effectiveGrades,
     currentSessions,
     activeRegisteredCourseCodes,
     offerings,
@@ -802,7 +838,7 @@ export function RegistrationHubView({
           </Text>
         </View>
         <Pressable
-          onPress={() => void syncAcademicData()}
+          onPress={() => void syncAcademicData(false)}
           disabled={syncing}
           style={[styles.refreshBtn, { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder }]}
         >

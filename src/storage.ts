@@ -1,12 +1,16 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
+import { mergeGradeChangeHistory } from './grades/gradeLogic.ts';
+import type { CachedGrades, GpaSimulationState, GradeChange } from './grades/types.ts';
+import { normalizeCourseCode } from './registration/builtInAuditPresets.ts';
 import { joinByteSafeChunks, splitIntoByteSafeChunks } from './secureChunking.ts';
 import { mergeChangeHistory } from './timetableLogic.ts';
 import type {
   AuthSession,
   CachedTimetable,
   ChangeHistoryRecord,
+  GradeNotificationMode,
   MorningTimeConfig,
   SavedCredentials,
   StoredTimetableChange,
@@ -32,6 +36,10 @@ const KEY_AUTH_EXPIRED_NOTIFIED = 'eiu_auth_expired_notified';
 const KEY_THEME_PREF = 'eiu_theme_preference';
 const KEY_CHANGE_HISTORY = 'eiu_change_history';
 const KEY_LAST_AUTH_METHOD = 'eiu_last_auth_method';
+const KEY_CACHED_GRADES = 'eiu_cached_grades_v1';
+const KEY_GRADE_NOTIF_MODE = 'eiu_grade_notif_mode';
+const KEY_GPA_SIM_PREFIX = 'eiu_gpa_sim_v1_';
+const MAX_CHANGE_HISTORY_ITEMS = 80;
 
 let historyWriteChain: Promise<void> = Promise.resolve();
 
@@ -282,13 +290,167 @@ export function appendChangeHistory(
   return enqueueHistoryMutation(async () => {
     if (changes.length === 0) return [];
     const existing = await readChangeHistoryInternal(studentId);
-    const { merged, added } = mergeChangeHistory(existing, changes, detectedAtIso, 50);
+    const { merged, added } = mergeChangeHistory(
+      existing,
+      changes,
+      detectedAtIso,
+      MAX_CHANGE_HISTORY_ITEMS,
+    );
     if (added.length > 0) {
       const record: ChangeHistoryRecord = { studentId, items: merged };
       await AsyncStorage.setItem(KEY_CHANGE_HISTORY, JSON.stringify(record));
     }
     return added;
   });
+}
+
+export function appendGradeChangeHistory(
+  studentId: string,
+  changes: GradeChange[],
+  detectedAtIso: string,
+): Promise<StoredTimetableChange[]> {
+  return enqueueHistoryMutation(async () => {
+    if (changes.length === 0) return [];
+    const existing = await readChangeHistoryInternal(studentId);
+    const { merged, added } = mergeGradeChangeHistory(
+      existing,
+      changes,
+      detectedAtIso,
+      MAX_CHANGE_HISTORY_ITEMS,
+    );
+    if (added.length > 0) {
+      const record: ChangeHistoryRecord = { studentId, items: merged };
+      await AsyncStorage.setItem(KEY_CHANGE_HISTORY, JSON.stringify(record));
+    }
+    return added;
+  });
+}
+
+export function markGradeChangesReadForCourse(
+  studentId: string,
+  courseKey: string,
+  subjectCode: string,
+): Promise<StoredTimetableChange[]> {
+  return enqueueHistoryMutation(async () => {
+    const existing = await readChangeHistoryInternal(studentId);
+    const normCode = normalizeCourseCode(subjectCode);
+    let mutated = false;
+    const updated = existing.map((item) => {
+      if (item.read || item.category !== 'grade') return item;
+      const matches = item.courseKey
+        ? item.courseKey === courseKey
+        : Boolean(normCode) && normalizeCourseCode(item.subjectCode) === normCode;
+      if (!matches) return item;
+      mutated = true;
+      return { ...item, read: true };
+    });
+    if (mutated) {
+      const record: ChangeHistoryRecord = { studentId, items: updated };
+      await AsyncStorage.setItem(KEY_CHANGE_HISTORY, JSON.stringify(record));
+    }
+    return updated;
+  });
+}
+
+export async function saveCachedGrades(cache: CachedGrades): Promise<void> {
+  try {
+    await AsyncStorage.setItem(KEY_CACHED_GRADES, JSON.stringify(cache));
+  } catch {
+    // Gracefully handle storage quota errors
+  }
+}
+
+export async function loadCachedGrades(): Promise<CachedGrades | null> {
+  try {
+    const raw = await AsyncStorage.getItem(KEY_CACHED_GRADES);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedGrades>;
+    if (!parsed || typeof parsed.studentId !== 'string' || !parsed.data) return null;
+    return {
+      studentId: parsed.studentId,
+      data: parsed.data,
+      lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : '',
+      schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 0,
+      earlyGrades:
+        parsed.earlyGrades &&
+        typeof parsed.earlyGrades === 'object' &&
+        !Array.isArray(parsed.earlyGrades)
+          ? parsed.earlyGrades
+          : undefined,
+      earlyTriggerSig:
+        typeof parsed.earlyTriggerSig === 'string' ? parsed.earlyTriggerSig : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function clearCachedGrades(): Promise<void> {
+  try {
+    await AsyncStorage.removeItem(KEY_CACHED_GRADES);
+  } catch {
+    // Ignore storage cleanup errors
+  }
+}
+
+export async function loadGradeNotificationMode(): Promise<GradeNotificationMode> {
+  try {
+    const val = await AsyncStorage.getItem(KEY_GRADE_NOTIF_MODE);
+    if (val === 'all' || val === 'final_only' || val === 'off') {
+      return val;
+    }
+    return 'all';
+  } catch {
+    return 'all';
+  }
+}
+
+export async function saveGradeNotificationMode(mode: GradeNotificationMode): Promise<void> {
+  try {
+    await AsyncStorage.setItem(KEY_GRADE_NOTIF_MODE, mode);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export async function loadGpaSimulationState(studentId: string): Promise<GpaSimulationState> {
+  const empty: GpaSimulationState = { overrides: {}, customCourses: [] };
+  if (!studentId) return empty;
+  try {
+    const raw = await AsyncStorage.getItem(`${KEY_GPA_SIM_PREFIX}${studentId}`);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<GpaSimulationState>;
+    return {
+      overrides:
+        parsed?.overrides && typeof parsed.overrides === 'object' && !Array.isArray(parsed.overrides)
+          ? parsed.overrides
+          : {},
+      customCourses: Array.isArray(parsed?.customCourses) ? parsed.customCourses : [],
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export async function saveGpaSimulationState(
+  studentId: string,
+  state: GpaSimulationState,
+): Promise<void> {
+  if (!studentId) return;
+  try {
+    await AsyncStorage.setItem(`${KEY_GPA_SIM_PREFIX}${studentId}`, JSON.stringify(state));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export async function clearGpaSimulationState(studentId: string): Promise<void> {
+  if (!studentId) return;
+  try {
+    await AsyncStorage.removeItem(`${KEY_GPA_SIM_PREFIX}${studentId}`);
+  } catch {
+    // Ignore storage cleanup errors
+  }
 }
 
 export function markAllChangesRead(studentId: string): Promise<StoredTimetableChange[]> {

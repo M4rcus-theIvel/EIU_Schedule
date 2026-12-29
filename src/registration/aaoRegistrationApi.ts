@@ -1,4 +1,5 @@
 import { authenticatedPost } from '../eiuApi.ts';
+import { decodeBase64ToBytes } from '../secureChunking.ts';
 import { assertValidEiuEnvelope, formatDateInHoChiMinh, selectActiveSemester } from '../timetableLogic.ts';
 import { normalizeCourseCode } from './builtInAuditPresets.ts';
 import {
@@ -36,6 +37,41 @@ export async function fetchStudentGrades(): Promise<EiuGradesData> {
     '',
   );
   return assertValidEiuEnvelope(res, 'Không lấy được bảng điểm từ cổng AAO.');
+}
+
+/**
+ * Calls the EIU portal's "In" button API (`/api/srm/w-inbangdiemqtmd`) which returns
+ * a Base64-encoded PDF transcript containing grades before detailed rows unlock.
+ */
+export async function fetchPrintedTranscriptPdfBytes(loaiNganh = 1): Promise<Uint8Array> {
+  const res = await authenticatedPost<unknown>('/api/srm/w-inbangdiemqtmd', {
+    NHHK: 0,
+    loai_nganh: loaiNganh,
+  });
+  const payload = assertValidEiuEnvelope(
+    res,
+    'Không lấy được file PDF bản in bảng điểm từ cổng AAO.',
+  );
+  if (typeof payload !== 'string' || !payload.trim()) {
+    throw new Error('Cổng AAO không trả về nội dung PDF bảng điểm hợp lệ.');
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = decodeBase64ToBytes(payload);
+  } catch {
+    throw new Error('Dữ liệu PDF bảng điểm từ cổng AAO bị lỗi mã hóa Base64.');
+  }
+  const hasPdfMagic =
+    bytes.length >= 5 &&
+    bytes[0] === 0x25 && // %
+    bytes[1] === 0x50 && // P
+    bytes[2] === 0x44 && // D
+    bytes[3] === 0x46 && // F
+    bytes[4] === 0x2d; // -
+  if (!hasPdfMagic) {
+    throw new Error('Phản hồi từ nút In cổng AAO không phải file PDF hợp lệ.');
+  }
+  return bytes;
 }
 
 export async function fetchStudentCtdt(): Promise<EiuCtdtData> {

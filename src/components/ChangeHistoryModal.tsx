@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -14,18 +14,26 @@ import {
   formatVietnameseDayLabel,
   getDayOfWeekFromYmd,
 } from '../timetableLogic.ts';
-import type { StoredTimetableChange, TimetableChangeType } from '../types.ts';
+import type {
+  GradeChangeType,
+  StoredTimetableChange,
+  TimetableChangeType,
+} from '../types.ts';
 import { CloseIcon } from './Icons.tsx';
 import { GlassSurface } from './LiquidGlass.tsx';
+
+export type ChangeHistoryFilter = 'all' | 'timetable' | 'grade';
 
 interface ChangeHistoryModalProps {
   visible: boolean;
   items: StoredTimetableChange[];
   theme: AppTheme;
+  initialFilter?: ChangeHistoryFilter;
   onClose: () => void;
   onMarkAllRead: () => void;
   onClearAll: () => void;
   onJumpToDate: (dateYmd: string) => void;
+  onJumpToGradeCourse: (item: StoredTimetableChange) => void;
 }
 
 function pad2(n: number): string {
@@ -44,10 +52,34 @@ function formatDetectedTime(iso: string): string {
 }
 
 function getChangeMeta(
-  type: TimetableChangeType,
+  type: TimetableChangeType | GradeChangeType,
   theme: AppTheme,
 ): { label: string; color: string; bg: string; border: string; text: string } {
   switch (type) {
+    case 'grade_posted':
+      return {
+        label: 'Điểm tổng kết mới',
+        color: theme.success,
+        bg: theme.successSoftBg,
+        border: theme.successSoftBorder,
+        text: theme.successText,
+      };
+    case 'grade_updated':
+      return {
+        label: 'Cập nhật / Phúc khảo',
+        color: theme.makeup,
+        bg: theme.makeupSoftBg,
+        border: theme.makeupSoftBorder,
+        text: theme.makeupText,
+      };
+    case 'component_updated':
+      return {
+        label: 'Điểm thành phần',
+        color: theme.teal,
+        bg: theme.tealSoftBg,
+        border: theme.tealSoftBorder,
+        text: theme.tealText,
+      };
     case 'cancelled':
       return {
         label: 'Báo nghỉ học',
@@ -120,12 +152,42 @@ export function ChangeHistoryModal({
   visible,
   items,
   theme,
+  initialFilter = 'all',
   onClose,
   onMarkAllRead,
   onClearAll,
   onJumpToDate,
+  onJumpToGradeCourse,
 }: ChangeHistoryModalProps) {
-  const unreadCount = items.reduce((sum, item) => sum + (item.read ? 0 : 1), 0);
+  const [filter, setFilter] = useState<ChangeHistoryFilter>(initialFilter);
+
+  useEffect(() => {
+    if (visible) {
+      setFilter(initialFilter);
+    }
+  }, [visible, initialFilter]);
+
+  const counts = useMemo(() => {
+    let unreadTotal = 0;
+    let unreadTimetable = 0;
+    let unreadGrade = 0;
+    for (const item of items) {
+      if (!item.read) {
+        unreadTotal += 1;
+        if (item.category === 'grade') unreadGrade += 1;
+        else unreadTimetable += 1;
+      }
+    }
+    return { unreadTotal, unreadTimetable, unreadGrade };
+  }, [items]);
+
+  const filteredItems = useMemo(() => {
+    if (filter === 'timetable') return items.filter((item) => item.category !== 'grade');
+    if (filter === 'grade') return items.filter((item) => item.category === 'grade');
+    return items;
+  }, [filter, items]);
+
+  const unreadCount = counts.unreadTotal;
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
@@ -177,15 +239,49 @@ export function ChangeHistoryModal({
           </View>
 
           <Text style={[styles.subtitle, { color: theme.textMuted }]}>
-            So sánh trực tiếp với phiên đồng bộ trước · lưu tối đa 50 cập nhật
+            So sánh trực tiếp với phiên đồng bộ trước · lưu tối đa 80 cập nhật
           </Text>
+
+          <View style={styles.filterBar}>
+            {(
+              [
+                { id: 'all', label: `Tất cả${counts.unreadTotal > 0 ? ` (${counts.unreadTotal})` : ''}` },
+                { id: 'timetable', label: `Lịch học${counts.unreadTimetable > 0 ? ` (${counts.unreadTimetable})` : ''}` },
+                { id: 'grade', label: `Điểm số${counts.unreadGrade > 0 ? ` (${counts.unreadGrade})` : ''}` },
+              ] as ReadonlyArray<{ id: ChangeHistoryFilter; label: string }>
+            ).map((opt) => {
+              const active = filter === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  onPress={() => setFilter(opt.id)}
+                  style={[
+                    styles.filterChip,
+                    {
+                      backgroundColor: active ? theme.accentSoftBg : theme.wellBg,
+                      borderColor: active ? theme.accent : theme.wellBorder,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.filterChipText,
+                      { color: active ? theme.accentText : theme.textSecondary },
+                    ]}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
 
           <ScrollView
             style={styles.scroll}
             contentContainerStyle={styles.scrollContent}
             showsVerticalScrollIndicator={false}
           >
-            {items.length === 0 ? (
+            {filteredItems.length === 0 ? (
               <GlassSurface
                 theme={theme}
                 variant="well"
@@ -197,22 +293,33 @@ export function ChangeHistoryModal({
                   Chưa ghi nhận thay đổi nào
                 </Text>
                 <Text style={[styles.emptySub, { color: theme.textMuted }]}>
-                  Khi cổng trường đổi phòng, đổi giờ, báo nghỉ, thêm buổi dạy bù hoặc cập nhật giảng viên, chi tiết Trước → Sau sẽ lưu tại đây.
+                  {filter === 'grade'
+                    ? 'Khi giảng viên nhập điểm thành phần, điểm thi, điểm tổng kết hoặc sửa điểm, chi tiết Trước → Sau sẽ lưu tại đây.'
+                    : 'Khi cổng trường đổi phòng, đổi giờ, báo nghỉ, thêm buổi dạy bù hoặc cập nhật điểm số, chi tiết Trước → Sau sẽ lưu tại đây.'}
                 </Text>
               </GlassSurface>
             ) : (
-              items.map((item) => {
+              filteredItems.map((item) => {
+                const isGrade = item.category === 'grade';
                 const meta = getChangeMeta(item.type, theme);
-                const dayTitle = `${formatVietnameseDayLabel(getDayOfWeekFromYmd(item.date))} ${formatShortDm(item.date)}`;
-                const subjectLabel = item.subjectCode
-                  ? `${item.subjectCode} · ${dayTitle}`
-                  : `${item.subjectName} · ${dayTitle}`;
+                const subjectLabel = isGrade
+                  ? `${item.subjectCode || item.subjectName} · ${item.semesterName || 'Bảng điểm'}`
+                  : (() => {
+                      const dayTitle = `${formatVietnameseDayLabel(getDayOfWeekFromYmd(item.date))} ${formatShortDm(item.date)}`;
+                      return item.subjectCode
+                        ? `${item.subjectCode} · ${dayTitle}`
+                        : `${item.subjectName} · ${dayTitle}`;
+                    })();
 
                 return (
                   <Pressable
                     key={item.id}
                     onPress={() => {
-                      onJumpToDate(item.date);
+                      if (isGrade) {
+                        onJumpToGradeCourse(item);
+                      } else {
+                        onJumpToDate(item.date);
+                      }
                       onClose();
                     }}
                   >
@@ -249,6 +356,11 @@ export function ChangeHistoryModal({
                       <Text style={[styles.diffSubject, { color: theme.textPrimary }]}>
                         {subjectLabel}
                       </Text>
+                      {isGrade && item.subjectName && item.subjectCode ? (
+                        <Text style={[styles.gradeSubjectName, { color: theme.textSecondary }]}>
+                          {item.subjectName}
+                        </Text>
+                      ) : null}
 
                       {item.diffs.length > 0 ? (
                         <View style={styles.baList}>
@@ -420,6 +532,25 @@ const styles = StyleSheet.create({
   subtitle: {
     fontSize: 12,
     marginTop: -4,
+  },
+  filterBar: {
+    flexDirection: 'row',
+    gap: 7,
+  },
+  filterChip: {
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 5.5,
+  },
+  filterChipText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  gradeSubjectName: {
+    fontSize: 12.5,
+    fontWeight: '500',
+    marginTop: -3,
   },
   scroll: {
     flexGrow: 0,

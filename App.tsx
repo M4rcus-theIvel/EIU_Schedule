@@ -23,8 +23,9 @@ import {
   View,
 } from 'react-native';
 import { AnimatedSegmentedBar } from './src/components/AnimatedSegmentedBar.tsx';
-import { ChangeHistoryModal } from './src/components/ChangeHistoryModal.tsx';
+import { ChangeHistoryModal, type ChangeHistoryFilter } from './src/components/ChangeHistoryModal.tsx';
 import { ClassCard } from './src/components/ClassCard.tsx';
+import { GradesTabView, type GradeFocusTarget } from './src/components/GradesTabView.tsx';
 import {
   BellIcon,
   CalendarTabIcon,
@@ -33,6 +34,7 @@ import {
   ChevronRightIcon,
   CloseIcon,
   CompassRegIcon,
+  GradesTabIcon,
   MoonIcon,
   RefreshIcon,
   SlidersIcon,
@@ -41,6 +43,7 @@ import {
 import { AmbientBackdrop, GlassSurface } from './src/components/LiquidGlass.tsx';
 import { RegistrationHubView } from './src/components/registration/RegistrationHubView.tsx';
 import { WeekAgendaView } from './src/components/WeekAgendaView.tsx';
+import type { CachedGrades } from './src/grades/types.ts';
 import {
   EIU_FORGET_PASS_URL,
   GoogleAudienceRejectedError,
@@ -59,20 +62,28 @@ import {
   bumpSessionEpoch,
   ensureNotificationSetup,
   logoutAndCleanup,
+  openOrFetchPrintedTranscriptPdf,
   registerBackgroundSyncTask,
   rescheduleMorningNotifications,
   sendTestNotification,
+  syncStudentGrades,
   syncTimetable,
+  type GradesSyncOutcome,
 } from './src/notificationsAndSync.ts';
+import { exportPdfBytes } from './src/registration/fileExport.ts';
 import {
   DEFAULT_MORNING_TIME,
   clearChangeHistory,
   loadAuthSession,
+  loadCachedGrades,
   loadCachedTimetable,
   loadChangeHistory,
+  loadGradeNotificationMode,
   loadMorningTime,
   loadThemePreference,
   markAllChangesRead,
+  markGradeChangesReadForCourse,
+  saveGradeNotificationMode,
   saveMorningTime,
   saveThemePreference,
 } from './src/storage.ts';
@@ -90,6 +101,7 @@ import {
 import type {
   AuthSession,
   CachedTimetable,
+  GradeNotificationMode,
   MorningTimeConfig,
   ResolvedTheme,
   StoredTimetableChange,
@@ -98,7 +110,7 @@ import type {
 import { openExternalUrl } from './src/utils/links.ts';
 
 type ViewMode = 'day' | 'week';
-type AppMainTab = 'timetable' | 'registration';
+type AppMainTab = 'timetable' | 'grades' | 'registration';
 
 const ANDROID_TOP_INSET =
   Platform.OS === 'android' ? Math.max(RNStatusBar.currentHeight ?? 0, 36) : 0;
@@ -115,6 +127,14 @@ const THEME_OPTIONS: Array<{ value: ThemePreference; label: string }> = [
   { value: 'light', label: 'Sáng' },
   { value: 'dark', label: 'Tối' },
 ];
+
+const GRADE_NOTIF_OPTIONS: Array<{ value: GradeNotificationMode; label: string }> = [
+  { value: 'all', label: 'Mọi cập nhật' },
+  { value: 'final_only', label: 'Chỉ tổng kết' },
+  { value: 'off', label: 'Tắt' },
+];
+
+const AUTO_SYNC_COOLDOWN_MS = 15 * 60 * 1000;
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -146,8 +166,12 @@ export default function App() {
   const [booting, setBooting] = useState(true);
   const [session, setSession] = useState<AuthSession | null>(null);
   const [cache, setCache] = useState<CachedTimetable | null>(null);
+  const [gradesCache, setGradesCache] = useState<CachedGrades | null>(null);
+  const [gradeNotifMode, setGradeNotifMode] = useState<GradeNotificationMode>('all');
   const [morningTime, setMorningTime] = useState<MorningTimeConfig>(DEFAULT_MORNING_TIME);
   const [changeHistory, setChangeHistory] = useState<StoredTimetableChange[]>([]);
+  const [focusGradeTarget, setFocusGradeTarget] = useState<GradeFocusTarget | null>(null);
+  const [historyInitialFilter, setHistoryInitialFilter] = useState<ChangeHistoryFilter>('all');
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -174,6 +198,11 @@ export default function App() {
 
   const sessionRef = useRef<AuthSession | null>(null);
   sessionRef.current = session;
+  const syncingRef = useRef(false);
+  syncingRef.current = syncing;
+  const authExpiredBannerRef = useRef(false);
+  authExpiredBannerRef.current = authExpiredBanner;
+  const lastSyncAttemptTsRef = useRef(0);
 
   const translateX = useRef(new Animated.Value(0)).current;
   const contentOpacity = useRef(new Animated.Value(1)).current;
@@ -221,30 +250,42 @@ export default function App() {
   }, []);
 
   const refreshLocalState = useCallback(async (studentId: string) => {
-    const [storedCache, storedHistory] = await Promise.all([
+    const [storedCache, storedGrades, storedHistory] = await Promise.all([
       loadCachedTimetable(),
+      loadCachedGrades(),
       loadChangeHistory(studentId),
     ]);
     if (storedCache && storedCache.studentId === studentId) {
       setCache(storedCache);
+    }
+    if (storedGrades && storedGrades.studentId === studentId) {
+      setGradesCache(storedGrades);
     }
     setChangeHistory(storedHistory);
   }, []);
 
   const runSync = useCallback(
     async (_isRefresh = false) => {
+      lastSyncAttemptTsRef.current = Date.now();
       setSyncing(true);
       setSyncError('');
       const outcome = await syncTimetable({ isBackground: false });
       setSyncing(false);
       if (outcome.ok && outcome.cache) {
         setCache(outcome.cache);
+        if (outcome.gradesCache) {
+          setGradesCache(outcome.gradesCache);
+        }
         setAuthExpiredBanner(false);
-        const [latestHistory, freshSession] = await Promise.all([
+        const [latestHistory, freshSession, latestGrades] = await Promise.all([
           loadChangeHistory(outcome.cache.studentId),
           loadAuthSession(),
+          outcome.gradesCache ? Promise.resolve(outcome.gradesCache) : loadCachedGrades(),
         ]);
         setChangeHistory(latestHistory);
+        if (latestGrades && latestGrades.studentId === outcome.cache.studentId) {
+          setGradesCache(latestGrades);
+        }
         if (freshSession && freshSession.studentId === outcome.cache.studentId) {
           setSession(freshSession);
         }
@@ -264,6 +305,60 @@ export default function App() {
     [],
   );
 
+  const runGradesSync = useCallback(async (): Promise<GradesSyncOutcome> => {
+    const outcome = await syncStudentGrades({ isBackground: false });
+    if (outcome.ok && outcome.cache) {
+      setGradesCache(outcome.cache);
+      const latestHistory = await loadChangeHistory(outcome.cache.studentId);
+      setChangeHistory(latestHistory);
+    } else if (outcome.authExpired) {
+      setAuthExpiredBanner(true);
+    }
+    return outcome;
+  }, []);
+
+  const handleOpenPrintedPdf = useCallback(async (): Promise<{ ok: boolean; message?: string }> => {
+    const active = sessionRef.current;
+    if (!active) {
+      return { ok: false, message: 'Chưa đăng nhập.' };
+    }
+    const outcome = await openOrFetchPrintedTranscriptPdf();
+    if (outcome.authExpired) {
+      setAuthExpiredBanner(true);
+      return { ok: false, message: outcome.error || 'Phiên đăng nhập đã hết hạn.' };
+    }
+    if (outcome.updatedCache && outcome.updatedCache.studentId === active.studentId) {
+      setGradesCache(outcome.updatedCache);
+      if (outcome.newChanges.length > 0) {
+        const latestHistory = await loadChangeHistory(active.studentId);
+        setChangeHistory(latestHistory);
+      }
+    }
+    if (!outcome.ok || !outcome.pdfBytes) {
+      return { ok: false, message: outcome.error || 'Không tải được file PDF bảng điểm.' };
+    }
+    try {
+      const exported = await exportPdfBytes(
+        outcome.pdfBytes,
+        `EIU_InBangDiem_${active.studentId}.pdf`,
+      );
+      return {
+        ok: true,
+        message:
+          exported.method === 'web_open'
+            ? 'Đã mở bản In PDF bảng điểm gốc từ cổng AAO.'
+            : exported.method === 'web_download'
+              ? `Đã tải xuống ${exported.filename} (bản In PDF gốc).`
+              : `Đã xuất ${exported.filename} để xem hoặc lưu trên máy.`,
+      };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Không thể mở file PDF trên thiết bị này.',
+      };
+    }
+  }, []);
+
   useEffect(() => {
     let mounted = true;
     // Preload Google Sign-In SDK (GIS script on Web) before user clicks login button
@@ -272,20 +367,27 @@ export default function App() {
       setCustomGoogleClientId(getCustomGoogleWebClientId());
     }
     (async () => {
-      const [restored, storedCache, storedMorning, storedTheme] = await Promise.all([
-        restoreOrAutoLoginSession(),
-        loadCachedTimetable(),
-        loadMorningTime(),
-        loadThemePreference(),
-      ]);
+      const [restored, storedCache, storedGrades, storedMorning, storedTheme, storedGradeNotif] =
+        await Promise.all([
+          restoreOrAutoLoginSession(),
+          loadCachedTimetable(),
+          loadCachedGrades(),
+          loadMorningTime(),
+          loadThemePreference(),
+          loadGradeNotificationMode(),
+        ]);
       if (!mounted) return;
       setThemePreference(storedTheme);
       setMorningTime(storedMorning);
+      setGradeNotifMode(storedGradeNotif);
       const storedSession = restored.session;
       if (storedSession) {
         setSession(storedSession);
         if (storedCache && storedCache.studentId === storedSession.studentId) {
           setCache(storedCache);
+        }
+        if (storedGrades && storedGrades.studentId === storedSession.studentId) {
+          setGradesCache(storedGrades);
         }
         const storedHistory = await loadChangeHistory(storedSession.studentId);
         if (!mounted) return;
@@ -306,17 +408,43 @@ export default function App() {
     };
   }, [runSync]);
 
-  // Reload cached timetable and background-detected changes when returning to foreground
+  // Reload cached timetable/grades and background-detected changes when returning to foreground
+  // and politely trigger sync if last attempt was >= 15 minutes ago
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active' && sessionRef.current) {
         void refreshLocalState(sessionRef.current.studentId);
+        if (
+          !authExpiredBannerRef.current &&
+          !syncingRef.current &&
+          Date.now() - lastSyncAttemptTsRef.current >= AUTO_SYNC_COOLDOWN_MS
+        ) {
+          void runSync(false);
+        }
       }
     });
     return () => {
       sub.remove();
     };
-  }, [refreshLocalState]);
+  }, [refreshLocalState, runSync]);
+
+  // Polite foreground interval on Web so open tabs detect grade updates every 15 minutes
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !session) return;
+    const id = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      if (
+        !authExpiredBannerRef.current &&
+        !syncingRef.current &&
+        Date.now() - lastSyncAttemptTsRef.current >= AUTO_SYNC_COOLDOWN_MS
+      ) {
+        void runSync(false);
+      }
+    }, AUTO_SYNC_COOLDOWN_MS);
+    return () => clearInterval(id);
+  }, [session, runSync]);
 
   const runDirectionalTransition = useCallback(
     (direction: 1 | -1, onMidpoint: () => void, releaseVx = 0) => {
@@ -561,12 +689,19 @@ export default function App() {
     void handleSetTheme(nextPref);
   };
 
+  const handleSetGradeNotifMode = async (mode: GradeNotificationMode) => {
+    setGradeNotifMode(mode);
+    await saveGradeNotificationMode(mode);
+  };
+
   const handlePasswordLogin = async () => {
     setAuthError('');
     setAuthBusy(true);
     try {
       bumpSessionEpoch();
       const newSession = await loginWithPassword(username, password, rememberPassword);
+      setGradesCache(null);
+      setFocusGradeTarget(null);
       setSession(newSession);
       setPassword('');
       setAuthExpiredBanner(false);
@@ -595,6 +730,8 @@ export default function App() {
     try {
       bumpSessionEpoch();
       const newSession = await loginWithGoogleInteractive();
+      setGradesCache(null);
+      setFocusGradeTarget(null);
       setSession(newSession);
       setAuthExpiredBanner(false);
       setChangeHistory([]);
@@ -642,6 +779,19 @@ export default function App() {
     setChangeHistory(updated);
   };
 
+  const handleMarkGradeCourseRead = useCallback(
+    async (courseKey: string, subjectCode: string) => {
+      if (!sessionRef.current) return;
+      const updated = await markGradeChangesReadForCourse(
+        sessionRef.current.studentId,
+        courseKey,
+        subjectCode,
+      );
+      setChangeHistory(updated);
+    },
+    [],
+  );
+
   const handleClearChanges = async () => {
     await clearChangeHistory();
     setChangeHistory([]);
@@ -653,6 +803,8 @@ export default function App() {
     await logoutAndCleanup();
     setSession(null);
     setCache(null);
+    setGradesCache(null);
+    setFocusGradeTarget(null);
     setChangeHistory([]);
     setAuthExpiredBanner(false);
     setSyncError('');
@@ -669,6 +821,31 @@ export default function App() {
     () => changeHistory.reduce((sum, item) => sum + (item.read ? 0 : 1), 0),
     [changeHistory],
   );
+  const unreadTimetableCount = useMemo(
+    () =>
+      changeHistory.reduce(
+        (sum, item) => sum + (!item.read && item.category !== 'grade' ? 1 : 0),
+        0,
+      ),
+    [changeHistory],
+  );
+  const unreadGradeCount = useMemo(
+    () =>
+      changeHistory.reduce(
+        (sum, item) => sum + (!item.read && item.category === 'grade' ? 1 : 0),
+        0,
+      ),
+    [changeHistory],
+  );
+  const unreadGradeCourseKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const item of changeHistory) {
+      if (!item.read && item.category === 'grade' && item.courseKey) {
+        keys.add(item.courseKey);
+      }
+    }
+    return keys;
+  }, [changeHistory]);
 
   const dayIndicators = useMemo(() => {
     const map = new Map<string, { hasClass: boolean; hasMakeup: boolean }>();
@@ -1143,7 +1320,12 @@ export default function App() {
               </Pressable>
 
               <Pressable
-                onPress={() => setHistoryOpen(true)}
+                onPress={() => {
+                  setHistoryInitialFilter(
+                    unreadGradeCount > 0 && unreadTimetableCount === 0 ? 'grade' : 'all',
+                  );
+                  setHistoryOpen(true);
+                }}
                 accessibilityLabel="Xem lịch sử thay đổi"
               >
                 <GlassSurface
@@ -1213,7 +1395,14 @@ export default function App() {
           ) : null}
 
           {unreadCount > 0 ? (
-            <Pressable onPress={() => setHistoryOpen(true)}>
+            <Pressable
+              onPress={() => {
+                setHistoryInitialFilter(
+                  unreadGradeCount > 0 && unreadTimetableCount === 0 ? 'grade' : 'all',
+                );
+                setHistoryOpen(true);
+              }}
+            >
               <GlassSurface
                 theme={theme}
                 variant="chrome"
@@ -1225,7 +1414,11 @@ export default function App() {
                 <View style={styles.changeBannerLeft}>
                   <View style={[styles.pulseDot, { backgroundColor: theme.accent }]} />
                   <Text style={[styles.changeBannerText, { color: theme.textPrimary }]}>
-                    {unreadCount} thay đổi lịch học mới
+                    {unreadGradeCount > 0 && unreadTimetableCount > 0
+                      ? `${unreadGradeCount} cập nhật điểm · ${unreadTimetableCount} thay đổi lịch`
+                      : unreadGradeCount > 0
+                        ? `${unreadGradeCount} cập nhật điểm mới`
+                        : `${unreadTimetableCount} thay đổi lịch học mới`}
                   </Text>
                 </View>
                 <Text style={[styles.changeBannerCta, { color: theme.accentText }]}>
@@ -1235,7 +1428,21 @@ export default function App() {
             </Pressable>
           ) : null}
 
-          {activeTab === 'registration' ? (
+          {activeTab === 'grades' ? (
+            <GradesTabView
+              key={session.studentId}
+              theme={theme}
+              studentId={session.studentId}
+              studentName={session.studentName}
+              gradesCache={gradesCache}
+              syncing={syncing}
+              unreadGradeCourseKeys={unreadGradeCourseKeys}
+              focusTarget={focusGradeTarget}
+              onRefresh={() => runSync(true)}
+              onMarkCourseRead={handleMarkGradeCourseRead}
+              onOpenPrintedPdf={handleOpenPrintedPdf}
+            />
+          ) : activeTab === 'registration' ? (
             <RegistrationHubView
               key={session.studentId}
               theme={theme}
@@ -1243,6 +1450,9 @@ export default function App() {
               studentName={session.studentName}
               currentSessions={sessions}
               currentSemesterCode={cache?.semesterCode ?? null}
+              externalGrades={gradesCache?.data ?? null}
+              gradesLastSyncedAt={gradesCache?.lastSyncedAt ?? null}
+              onSyncGrades={runGradesSync}
               onAuthExpired={() => setAuthExpiredBanner(true)}
               onRefreshMainTimetable={async () => {
                 await runSync(false);
@@ -1569,8 +1779,25 @@ export default function App() {
                   renderIcon: (_active, tint) => <CalendarTabIcon size={17} color={tint} />,
                 },
                 {
+                  id: 'grades',
+                  label: 'Bảng điểm',
+                  renderIcon: (_active, tint) => (
+                    <View style={styles.tabIconWrap}>
+                      <GradesTabIcon size={17} color={tint} />
+                      {unreadGradeCount > 0 ? (
+                        <View
+                          style={[
+                            styles.tabUnreadDot,
+                            { backgroundColor: theme.accent, borderColor: theme.unreadDotRing },
+                          ]}
+                        />
+                      ) : null}
+                    </View>
+                  ),
+                },
+                {
                   id: 'registration',
-                  label: 'Đăng ký & Audit',
+                  label: 'ĐKMH',
                   renderIcon: (_active, tint) => <CompassRegIcon size={17} color={tint} />,
                 },
               ]}
@@ -1581,7 +1808,7 @@ export default function App() {
               radius={999}
               itemHeight={44}
               pad={5}
-              textSize={13}
+              textSize={12}
               style={styles.bottomTabShell}
             />
           </View>
@@ -1592,12 +1819,22 @@ export default function App() {
           visible={historyOpen}
           items={changeHistory}
           theme={theme}
+          initialFilter={historyInitialFilter}
           onClose={() => setHistoryOpen(false)}
           onMarkAllRead={() => void handleMarkAllChangesRead()}
           onClearAll={() => void handleClearChanges()}
           onJumpToDate={(dateYmd) => {
+            setActiveTab('timetable');
             setSelectedDate(dateYmd);
             setViewMode('day');
+          }}
+          onJumpToGradeCourse={(item) => {
+            setActiveTab('grades');
+            setFocusGradeTarget({
+              courseKey: item.courseKey,
+              subjectCode: item.subjectCode,
+              nonce: Date.now(),
+            });
           }}
         />
 
@@ -1738,9 +1975,45 @@ export default function App() {
                   })}
                 </View>
 
+                <Text style={[styles.settingSectionTitle, { color: theme.textPrimary }]}>
+                  Thông báo cập nhật điểm
+                </Text>
+                <View style={styles.themeRow}>
+                  {GRADE_NOTIF_OPTIONS.map((opt) => {
+                    const selected = gradeNotifMode === opt.value;
+                    return (
+                      <Pressable
+                        key={opt.value}
+                        style={[
+                          styles.themeChip,
+                          {
+                            backgroundColor: selected
+                              ? theme.activeDayBg[0]
+                              : theme.isDark
+                                ? 'rgba(255, 255, 255, 0.08)'
+                                : 'rgba(15, 23, 42, 0.05)',
+                            borderColor: selected ? theme.activeDayBorder : theme.inputBorder,
+                          },
+                        ]}
+                        onPress={() => void handleSetGradeNotifMode(opt.value)}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.gradeNotifChipText,
+                            { color: selected ? '#FFFFFF' : theme.textSecondary },
+                          ]}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
                 <Text style={[styles.settingNote, { color: theme.textMuted }]}>
                   Tác vụ chạy ngầm do Android/iOS điều phối theo mức pin. Bạn nên tắt tối ưu pin cho
-                  app để nhận cảnh báo đổi lịch sớm hơn. Riêng lịch sáng{' '}
+                  app để nhận cảnh báo đổi lịch và điểm mới sớm hơn. Riêng lịch sáng{' '}
                   {formatTimeConfig(morningTime)} đã được hẹn sẵn 28 ngày nên luôn đúng giờ kể cả
                   khi tắt mạng.
                 </Text>
@@ -2223,6 +2496,10 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '600',
   },
+  gradeNotifChipText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+  },
   timeAdjustRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2312,5 +2589,20 @@ const styles = StyleSheet.create({
   bottomTabLabel: {
     fontSize: 13,
     fontWeight: '800',
+  },
+  tabIconWrap: {
+    width: 18,
+    height: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tabUnreadDot: {
+    position: 'absolute',
+    top: -1,
+    right: -2,
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    borderWidth: 1.5,
   },
 });

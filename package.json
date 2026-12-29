@@ -11,7 +11,7 @@
     "android": "expo run:android",
     "ios": "expo run:ios",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
-    "test": "node --test tests/timetableLogic.test.ts tests/proxyRules.test.ts tests/builtInAuditPresets.test.ts tests/auditParser.test.ts tests/auditExporter.test.ts tests/scheduleParser.test.ts tests/schedulerEngine.test.ts"
+    "test": "node --test tests/timetableLogic.test.ts tests/proxyRules.test.ts tests/builtInAuditPresets.test.ts tests/auditParser.test.ts tests/auditExporter.test.ts tests/scheduleParser.test.ts tests/schedulerEngine.test.ts tests/gradeLogic.test.ts tests/gradeExporter.test.ts tests/earlyGrades.test.ts"
   },
   "dependencies": {
     "@expo/metro-runtime": "~6.1.2",

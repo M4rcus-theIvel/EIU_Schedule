@@ -181,21 +181,32 @@ export interface ReconciledAudit {
 
 /* ===== EIU Portal API Payload Types ===== */
 
+export interface EiuGradeComponentItem {
+  ky_hieu?: string | null;
+  ten_thanh_phan?: string | null;
+  trong_so?: string | number | null;
+  diem_thanh_phan?: string | number | null;
+}
+
 export interface EiuGradeCourseItem {
   ma_mon?: string | null;
   ma_mon_hoc?: string | null;
   ma_mon_tt?: string | null;
   ten_mon?: string | null;
   ten_mon_eg?: string | null;
+  nhom_to?: string | null;
   so_tin_chi?: string | number | null;
   so_tin_chi_tt?: string | number | null;
   diem_tk?: string | number | null;
   diem_tk_so?: string | number | null;
   diem_tk_chu?: string | null;
+  diem_giua_ky?: string | number | null;
   diem_thi?: string | number | null;
+  ds_diem_thanh_phan?: EiuGradeComponentItem[] | null;
   ket_qua?: number | string | null;
   khong_tinh_diem_tbtl?: number | string | null;
   loai_nganh?: number | null;
+  ghi_chu?: string | null;
 }
 
 export interface EiuGradeSemester {
@@ -207,6 +218,8 @@ export interface EiuGradeSemester {
   dtb_tich_luy_he_10?: string | number | null;
   so_tin_chi_dat_hk?: string | number | null;
   so_tin_chi_dat_tich_luy?: string | number | null;
+  xep_loai_tkb_hk?: string | null;
+  xep_loai_tkb_hk_eg?: string | null;
   ds_diem_mon_hoc?: EiuGradeCourseItem[];
 }
 

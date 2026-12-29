@@ -140,7 +140,22 @@ export type TimetableDiffField =
   | 'status'
   | 'lecturer'
   | 'note'
-  | 'onlineLink';
+  | 'onlineLink'
+  | 'grade10'
+  | 'grade4'
+  | 'letterGrade'
+  | 'result'
+  | 'examScore'
+  | 'componentScore';
+
+export type GradeNotificationMode = 'all' | 'final_only' | 'off';
+
+export type GradeChangeType =
+  | 'grade_posted'
+  | 'grade_updated'
+  | 'component_updated';
+
+export type ChangeCategory = 'timetable' | 'grade';
 
 export interface TimetableFieldDiff {
   field: TimetableDiffField;
@@ -164,7 +179,11 @@ export interface StoredTimetableChange {
   sessionId: string;
   detectedAt: string;
   read: boolean;
-  type: TimetableChangeType;
+  type: TimetableChangeType | GradeChangeType;
+  category?: ChangeCategory;
+  semesterCode?: string;
+  semesterName?: string;
+  courseKey?: string;
   title: string;
   body: string;
   subjectCode: string;

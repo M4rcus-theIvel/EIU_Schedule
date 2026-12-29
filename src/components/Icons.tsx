@@ -308,3 +308,32 @@ export function ShieldCheckIcon({ size = 16, color, strokeWidth = 1.85 }: IconPr
     </Svg>
   );
 }
+
+export function GradesTabIcon({ size = 18, color, strokeWidth = 1.85 }: IconProps) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Path
+        d="M2 9l10-5 10 5-10 5L2 9z"
+        stroke={color}
+        strokeWidth={strokeWidth}
+        strokeLinejoin="round"
+      />
+      <Path
+        d="M6 11.2V16c0 1.4 2.7 3 6 3s6-1.6 6-3v-4.8"
+        stroke={color}
+        strokeWidth={strokeWidth}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <Line
+        x1="21"
+        y1="9.5"
+        x2="21"
+        y2="15"
+        stroke={color}
+        strokeWidth={strokeWidth}
+        strokeLinecap="round"
+      />
+    </Svg>
+  );
+}

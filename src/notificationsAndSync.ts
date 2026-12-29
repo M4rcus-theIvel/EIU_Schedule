@@ -8,7 +8,27 @@ import {
   fetchCurrentTimetable,
   signOutGoogleSafely,
 } from './eiuApi.ts';
-import { fetchOpenOfferings } from './registration/aaoRegistrationApi.ts';
+import {
+  analyzeHiddenGradeDiscrepancies,
+  matchPdfRowsToHiddenCourses,
+  pruneCarryForwardEarlyGrades,
+} from './grades/earlyGradeResolver.ts';
+import {
+  GRADES_CACHE_SCHEMA_VERSION,
+  diffGradeChanges,
+  filterGradeChangesForHistory,
+  filterGradeChangesForPush,
+  normalizeTranscript,
+  summarizeGradeAlerts,
+} from './grades/gradeLogic.ts';
+import { parsePrintedTranscriptPdf } from './grades/pdfTranscriptParser.ts';
+import type { CachedGrades } from './grades/types.ts';
+import {
+  fetchOpenOfferings,
+  fetchPrintedTranscriptPdfBytes,
+  fetchStudentGrades,
+} from './registration/aaoRegistrationApi.ts';
+import type { EiuGradesData } from './registration/types.ts';
 import {
   clearVolatileRegistrationCache,
   loadRegistrationUserState,
@@ -16,13 +36,18 @@ import {
 } from './registration/storage.ts';
 import {
   appendChangeHistory,
+  appendGradeChangeHistory,
   clearAuthSession,
+  clearCachedGrades,
   clearCachedTimetable,
   clearChangeHistory,
   getAuthExpiredNotified,
   loadAuthSession,
+  loadCachedGrades,
   loadCachedTimetable,
+  loadGradeNotificationMode,
   loadMorningTime,
+  saveCachedGrades,
   saveCachedTimetable,
   saveLastAuthMethod,
   setAuthExpiredNotified,
@@ -46,6 +71,7 @@ export const EIU_TIMETABLE_BACKGROUND_SYNC = 'EIU_TIMETABLE_BACKGROUND_SYNC';
 
 const CHANNEL_CHANGES = 'timetable-changes';
 const CHANNEL_MORNING = 'morning-summary';
+const CHANNEL_GRADES = 'grade-updates';
 const MORNING_PREFIX = 'morning-';
 
 const IS_WEB = Platform.OS === 'web';
@@ -63,19 +89,60 @@ if (!IS_WEB) {
 
 let sessionEpoch = 0;
 let inFlightSync: Promise<SyncOutcome> | null = null;
+let inFlightGradesSync: Promise<GradesSyncOutcome> | null = null;
+let lastPrintedPdfCache: {
+  studentId: string;
+  epoch: number;
+  triggerSig: string;
+  bytes: Uint8Array;
+  fetchedAt: string;
+} | null = null;
 let channelsInitialized = false;
 
 export function bumpSessionEpoch(): number {
   sessionEpoch += 1;
+  inFlightSync = null;
+  inFlightGradesSync = null;
+  lastPrintedPdfCache = null;
   bumpAuthEpoch();
   return sessionEpoch;
+}
+
+function deriveLoaiNganh(data: EiuGradesData): number {
+  for (const sem of data.ds_diem_hocky ?? []) {
+    for (const item of sem.ds_diem_mon_hoc ?? []) {
+      const n = Number(item.loai_nganh);
+      if (Number.isFinite(n) && n > 0) return Math.floor(n);
+    }
+  }
+  return 1;
+}
+
+export interface PrintedPdfOpenOutcome {
+  ok: boolean;
+  pdfBytes: Uint8Array | null;
+  updatedCache: CachedGrades | null;
+  newChanges: StoredTimetableChange[];
+  authExpired: boolean;
+  error?: string;
+}
+
+export interface GradesSyncOutcome {
+  ok: boolean;
+  cache: CachedGrades | null;
+  changeCount: number;
+  newChanges: StoredTimetableChange[];
+  authExpired: boolean;
+  error?: string;
 }
 
 export interface SyncOutcome {
   ok: boolean;
   cache: CachedTimetable | null;
+  gradesCache: CachedGrades | null;
   changeCount: number;
   newChanges: StoredTimetableChange[];
+  newGradeChanges: StoredTimetableChange[];
   authExpired: boolean;
   error?: string;
 }
@@ -97,6 +164,11 @@ export async function ensureNotificationSetup(requestPermission: boolean): Promi
     });
     await Notifications.setNotificationChannelAsync(CHANNEL_MORNING, {
       name: 'Tóm tắt lịch buổi sáng',
+      importance: Notifications.AndroidImportance.HIGH,
+      sound: 'default',
+    });
+    await Notifications.setNotificationChannelAsync(CHANNEL_GRADES, {
+      name: 'Cập nhật điểm môn học',
       importance: Notifications.AndroidImportance.HIGH,
       sound: 'default',
     });
@@ -122,6 +194,24 @@ export async function sendSeatAlertNotification(title: string, body: string): Pr
     return;
   }
   await sendImmediateAlert(title, body);
+}
+
+export async function sendGradeAlertNotification(title: string, body: string): Promise<void> {
+  if (IS_WEB) {
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+      try {
+        new Notification(title, { body });
+      } catch {
+        // Ignore browser notification errors
+      }
+    }
+    return;
+  }
+  await ensureNotificationSetup(false);
+  await Notifications.scheduleNotificationAsync({
+    content: { title, body, sound: 'default' },
+    trigger: Platform.OS === 'android' ? { channelId: CHANNEL_GRADES } : null,
+  });
 }
 
 async function sendImmediateAlert(title: string, body: string): Promise<void> {
@@ -194,17 +284,415 @@ export async function rescheduleMorningNotifications(
   return plans.length;
 }
 
+export function syncStudentGrades(options?: { isBackground?: boolean }): Promise<GradesSyncOutcome> {
+  if (inFlightGradesSync) {
+    return inFlightGradesSync;
+  }
+
+  let runPromise: Promise<GradesSyncOutcome> | null = null;
+  runPromise = (async (): Promise<GradesSyncOutcome> => {
+    const startEpoch = sessionEpoch;
+    try {
+      const activeSession = await loadAuthSession();
+      if (!activeSession) {
+        return {
+          ok: false,
+          cache: null,
+          changeCount: 0,
+          newChanges: [],
+          authExpired: true,
+        };
+      }
+      const expectedStudentId = activeSession.studentId;
+      const previousCache = await loadCachedGrades();
+
+      const fetchedData = await fetchStudentGrades();
+
+      const latestSession = await loadAuthSession();
+      if (startEpoch !== sessionEpoch || !latestSession || latestSession.studentId !== expectedStudentId) {
+        return {
+          ok: false,
+          cache: null,
+          changeCount: 0,
+          newChanges: [],
+          authExpired: false,
+        };
+      }
+
+      const validPrevious =
+        previousCache &&
+        previousCache.studentId === expectedStudentId &&
+        previousCache.schemaVersion === GRADES_CACHE_SCHEMA_VERSION
+          ? previousCache
+          : null;
+
+      const prevCount = validPrevious ? normalizeTranscript(validPrevious.data).totalCourseCount : 0;
+      const nextCount = normalizeTranscript(fetchedData).totalCourseCount;
+
+      // Guard against transient empty SRM portal responses clobbering a populated cache
+      if (validPrevious && prevCount > 0 && nextCount === 0) {
+        return {
+          ok: true,
+          cache: validPrevious,
+          changeCount: 0,
+          newChanges: [],
+          authExpired: false,
+        };
+      }
+
+      const detectedAtIso = new Date().toISOString();
+      const carriedEarly = pruneCarryForwardEarlyGrades(
+        validPrevious?.earlyGrades,
+        fetchedData,
+      );
+      const analysis = analyzeHiddenGradeDiscrepancies(
+        fetchedData,
+        validPrevious?.data ?? null,
+        carriedEarly,
+      );
+
+      let nextEarlyGrades = carriedEarly;
+      let nextTriggerSig: string | undefined = undefined;
+
+      if (analysis.needsPdfFetch) {
+        if (validPrevious && validPrevious.earlyTriggerSig === analysis.triggerSig) {
+          // Reuse cached result (even if 0 matches) to avoid infinite PDF re-downloads
+          nextEarlyGrades = carriedEarly;
+          nextTriggerSig = analysis.triggerSig;
+        } else {
+          try {
+            const pdfBytes = await fetchPrintedTranscriptPdfBytes(deriveLoaiNganh(fetchedData));
+            const midSession = await loadAuthSession();
+            if (startEpoch !== sessionEpoch || !midSession || midSession.studentId !== expectedStudentId) {
+              return {
+                ok: false,
+                cache: null,
+                changeCount: 0,
+                newChanges: [],
+                authExpired: false,
+              };
+            }
+            lastPrintedPdfCache = {
+              studentId: expectedStudentId,
+              epoch: startEpoch,
+              triggerSig: analysis.triggerSig,
+              bytes: pdfBytes,
+              fetchedAt: detectedAtIso,
+            };
+            const pdfRows = parsePrintedTranscriptPdf(pdfBytes);
+            const matched = matchPdfRowsToHiddenCourses(fetchedData, pdfRows, detectedAtIso);
+            nextEarlyGrades = pruneCarryForwardEarlyGrades(
+              { ...carriedEarly, ...matched },
+              fetchedData,
+            );
+            nextTriggerSig = analysis.triggerSig;
+          } catch {
+            // Preserve carried-forward early grades on transient PDF error and retry next sync
+            nextEarlyGrades = carriedEarly;
+            nextTriggerSig = validPrevious?.earlyTriggerSig;
+          }
+        }
+      } else {
+        // Clear trigger signature once discrepancy resolves so future shifts re-trigger cleanly
+        nextEarlyGrades = carriedEarly;
+        nextTriggerSig = undefined;
+      }
+
+      const rawChanges = diffGradeChanges(
+        validPrevious ? validPrevious.data : null,
+        fetchedData,
+        validPrevious?.earlyGrades ?? null,
+        nextEarlyGrades,
+      );
+
+      const newCache: CachedGrades = {
+        studentId: expectedStudentId,
+        data: fetchedData,
+        lastSyncedAt: detectedAtIso,
+        schemaVersion: GRADES_CACHE_SCHEMA_VERSION,
+        earlyGrades: nextEarlyGrades,
+        earlyTriggerSig: nextTriggerSig,
+      };
+      await saveCachedGrades(newCache);
+
+      const notifMode = await loadGradeNotificationMode();
+      const historyCandidates = filterGradeChangesForHistory(rawChanges, notifMode);
+      const pushCandidates = filterGradeChangesForPush(rawChanges, notifMode);
+
+      let addedChanges: StoredTimetableChange[] = [];
+      if (historyCandidates.length > 0) {
+        try {
+          addedChanges = await appendGradeChangeHistory(
+            expectedStudentId,
+            historyCandidates,
+            detectedAtIso,
+          );
+        } catch {
+          addedChanges = [];
+        }
+      }
+
+      if (pushCandidates.length > 0) {
+        const addedFingerprints = new Set(addedChanges.map((item) => item.fingerprint));
+        const unnotifiedPush =
+          addedChanges.length > 0
+            ? pushCandidates.filter((c) => addedFingerprints.has(c.fingerprint))
+            : [];
+        const alerts = summarizeGradeAlerts(unnotifiedPush);
+        for (const alert of alerts) {
+          try {
+            await sendGradeAlertNotification(alert.title, alert.body);
+          } catch {
+            // Never fail grade sync if local notification dispatch throws
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        cache: newCache,
+        changeCount: historyCandidates.length,
+        newChanges: addedChanges,
+        authExpired: false,
+      };
+    } catch (err: unknown) {
+      if (err instanceof AuthExpiredError) {
+        if (options?.isBackground && startEpoch === sessionEpoch) {
+          const alreadyNotified = await getAuthExpiredNotified();
+          if (!alreadyNotified) {
+            await setAuthExpiredNotified(true);
+            await sendImmediateAlert(
+              'Cần đăng nhập lại EIU TKB',
+              'Phiên đăng nhập cổng trường đã hết hạn. Mở app để đăng nhập lại và tiếp tục theo dõi lịch học & điểm số.',
+            );
+          }
+        }
+        return {
+          ok: false,
+          cache: null,
+          changeCount: 0,
+          newChanges: [],
+          authExpired: true,
+          error: err.message,
+        };
+      }
+      return {
+        ok: false,
+        cache: null,
+        changeCount: 0,
+        newChanges: [],
+        authExpired: false,
+        error: err instanceof Error ? err.message : 'Không thể đồng bộ bảng điểm.',
+      };
+    } finally {
+      if (inFlightGradesSync === runPromise) {
+        inFlightGradesSync = null;
+      }
+    }
+  })();
+
+  inFlightGradesSync = runPromise;
+  return runPromise;
+}
+
+export async function openOrFetchPrintedTranscriptPdf(options?: {
+  forceRefresh?: boolean;
+}): Promise<PrintedPdfOpenOutcome> {
+  if (inFlightGradesSync) {
+    try {
+      await inFlightGradesSync;
+    } catch {
+      // Ignore sync failure; proceed with manual PDF fetch
+    }
+  }
+
+  const startEpoch = sessionEpoch;
+  const activeSession = await loadAuthSession();
+  if (!activeSession) {
+    return {
+      ok: false,
+      pdfBytes: null,
+      updatedCache: null,
+      newChanges: [],
+      authExpired: true,
+      error: 'Phiên đăng nhập đã hết hạn.',
+    };
+  }
+  const expectedStudentId = activeSession.studentId;
+  const latestBefore = await loadCachedGrades();
+  const validBefore =
+    latestBefore && latestBefore.studentId === expectedStudentId ? latestBefore : null;
+  const currentSig = validBefore?.earlyTriggerSig ?? '';
+
+  if (
+    !options?.forceRefresh &&
+    lastPrintedPdfCache &&
+    lastPrintedPdfCache.studentId === expectedStudentId &&
+    lastPrintedPdfCache.epoch === startEpoch &&
+    lastPrintedPdfCache.triggerSig === currentSig
+  ) {
+    return {
+      ok: true,
+      pdfBytes: lastPrintedPdfCache.bytes,
+      updatedCache: null,
+      newChanges: [],
+      authExpired: false,
+    };
+  }
+
+  try {
+    const loaiNganh = validBefore ? deriveLoaiNganh(validBefore.data) : 1;
+    const pdfBytes = await fetchPrintedTranscriptPdfBytes(loaiNganh);
+
+    const sessionAfter = await loadAuthSession();
+    if (
+      startEpoch !== sessionEpoch ||
+      !sessionAfter ||
+      sessionAfter.studentId !== expectedStudentId
+    ) {
+      return {
+        ok: false,
+        pdfBytes: null,
+        updatedCache: null,
+        newChanges: [],
+        authExpired: false,
+      };
+    }
+
+    const freshBeforeSave = await loadCachedGrades();
+    const validFresh =
+      freshBeforeSave &&
+      freshBeforeSave.studentId === expectedStudentId &&
+      freshBeforeSave.schemaVersion === GRADES_CACHE_SCHEMA_VERSION
+        ? freshBeforeSave
+        : null;
+
+    const nowIso = new Date().toISOString();
+    let updatedCache: CachedGrades | null = null;
+    let addedChanges: StoredTimetableChange[] = [];
+
+    if (validFresh) {
+      const analysis = analyzeHiddenGradeDiscrepancies(validFresh.data, null, validFresh.earlyGrades);
+      const pdfRows = parsePrintedTranscriptPdf(pdfBytes);
+      const carried = pruneCarryForwardEarlyGrades(validFresh.earlyGrades, validFresh.data);
+      const matched = matchPdfRowsToHiddenCourses(validFresh.data, pdfRows, nowIso);
+      const mergedEarly = pruneCarryForwardEarlyGrades(
+        { ...carried, ...matched },
+        validFresh.data,
+      );
+
+      const newSig = analysis.needsPdfFetch ? analysis.triggerSig : undefined;
+      lastPrintedPdfCache = {
+        studentId: expectedStudentId,
+        epoch: startEpoch,
+        triggerSig: newSig ?? '',
+        bytes: pdfBytes,
+        fetchedAt: nowIso,
+      };
+
+      const rawChanges = diffGradeChanges(
+        validFresh.data,
+        validFresh.data,
+        validFresh.earlyGrades ?? null,
+        mergedEarly,
+      );
+
+      const nextCache: CachedGrades = {
+        ...validFresh,
+        earlyGrades: mergedEarly,
+        earlyTriggerSig: newSig,
+      };
+      await saveCachedGrades(nextCache);
+      updatedCache = nextCache;
+
+      if (rawChanges.length > 0) {
+        const notifMode = await loadGradeNotificationMode();
+        const historyCandidates = filterGradeChangesForHistory(rawChanges, notifMode);
+        const pushCandidates = filterGradeChangesForPush(rawChanges, notifMode);
+        if (historyCandidates.length > 0) {
+          try {
+            addedChanges = await appendGradeChangeHistory(
+              expectedStudentId,
+              historyCandidates,
+              nowIso,
+            );
+          } catch {
+            addedChanges = [];
+          }
+        }
+        if (pushCandidates.length > 0 && addedChanges.length > 0) {
+          const addedFps = new Set(addedChanges.map((item) => item.fingerprint));
+          const alerts = summarizeGradeAlerts(
+            pushCandidates.filter((c) => addedFps.has(c.fingerprint)),
+          );
+          for (const alert of alerts) {
+            try {
+              await sendGradeAlertNotification(alert.title, alert.body);
+            } catch {
+              // Ignore local notification dispatch errors
+            }
+          }
+        }
+      }
+    } else {
+      lastPrintedPdfCache = {
+        studentId: expectedStudentId,
+        epoch: startEpoch,
+        triggerSig: '',
+        bytes: pdfBytes,
+        fetchedAt: nowIso,
+      };
+    }
+
+    return {
+      ok: true,
+      pdfBytes,
+      updatedCache,
+      newChanges: addedChanges,
+      authExpired: false,
+    };
+  } catch (err: unknown) {
+    if (err instanceof AuthExpiredError) {
+      return {
+        ok: false,
+        pdfBytes: null,
+        updatedCache: null,
+        newChanges: [],
+        authExpired: true,
+        error: err.message,
+      };
+    }
+    return {
+      ok: false,
+      pdfBytes: null,
+      updatedCache: null,
+      newChanges: [],
+      authExpired: false,
+      error: err instanceof Error ? err.message : 'Không thể tải PDF bảng điểm từ cổng AAO.',
+    };
+  }
+}
+
 export function syncTimetable(options: { isBackground: boolean }): Promise<SyncOutcome> {
   if (inFlightSync) {
     return inFlightSync;
   }
 
-  const run = async (): Promise<SyncOutcome> => {
+  let runPromise: Promise<SyncOutcome> | null = null;
+  runPromise = (async (): Promise<SyncOutcome> => {
     const startEpoch = sessionEpoch;
     try {
       const activeSession = await loadAuthSession();
       if (!activeSession) {
-        return { ok: false, cache: null, changeCount: 0, newChanges: [], authExpired: true };
+        return {
+          ok: false,
+          cache: null,
+          gradesCache: null,
+          changeCount: 0,
+          newChanges: [],
+          newGradeChanges: [],
+          authExpired: true,
+        };
       }
       const expectedStudentId = activeSession.studentId;
       const previousCache = await loadCachedTimetable();
@@ -214,7 +702,15 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
       // Guard against logout/account-switch (including re-login as same student) while fetch was in flight
       const latestSession = await loadAuthSession();
       if (startEpoch !== sessionEpoch || !latestSession || latestSession.studentId !== expectedStudentId) {
-        return { ok: false, cache: null, changeCount: 0, newChanges: [], authExpired: false };
+        return {
+          ok: false,
+          cache: null,
+          gradesCache: null,
+          changeCount: 0,
+          newChanges: [],
+          newGradeChanges: [],
+          authExpired: false,
+        };
       }
 
       const previousSessions =
@@ -227,7 +723,26 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
 
       // Guard against transient empty portal responses clobbering a populated cache or emitting mass removals
       if (previousSessions && previousSessions.length > 0 && fetched.sessions.length === 0) {
-        return { ok: true, cache: previousCache, changeCount: 0, newChanges: [], authExpired: false };
+        let gradesCacheOnEmpty: CachedGrades | null = null;
+        let newGradeChangesOnEmpty: StoredTimetableChange[] = [];
+        try {
+          const gOut = await syncStudentGrades({ isBackground: options.isBackground });
+          if (gOut.ok) {
+            gradesCacheOnEmpty = gOut.cache;
+            newGradeChangesOnEmpty = gOut.newChanges;
+          }
+        } catch {
+          // Isolated grade sync failure must not fail timetable sync
+        }
+        return {
+          ok: true,
+          cache: previousCache,
+          gradesCache: gradesCacheOnEmpty,
+          changeCount: 0,
+          newChanges: [],
+          newGradeChanges: newGradeChangesOnEmpty,
+          authExpired: false,
+        };
       }
 
       const detectedAtIso = new Date().toISOString();
@@ -260,6 +775,19 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
       const alerts = summarizeChangeAlerts(changes);
       for (const alert of alerts) {
         await sendImmediateAlert(alert.title, alert.body);
+      }
+
+      // Isolated grade sync & update alerts (SRM failures never break timetable sync)
+      let gradesCache: CachedGrades | null = null;
+      let newGradeChanges: StoredTimetableChange[] = [];
+      try {
+        const gradesOutcome = await syncStudentGrades({ isBackground: options.isBackground });
+        if (gradesOutcome.ok) {
+          gradesCache = gradesOutcome.cache;
+          newGradeChanges = gradesOutcome.newChanges;
+        }
+      } catch {
+        // Isolated grade sync errors must never fail timetable sync
       }
 
       // Isolated watchlist seat check (skips network completely when watchlist is empty)
@@ -320,8 +848,10 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
       return {
         ok: true,
         cache: newCache,
+        gradesCache,
         changeCount: changes.length,
         newChanges: addedChanges,
+        newGradeChanges,
         authExpired: false,
       };
     } catch (err: unknown) {
@@ -339,8 +869,10 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
         return {
           ok: false,
           cache: null,
+          gradesCache: null,
           changeCount: 0,
           newChanges: [],
+          newGradeChanges: [],
           authExpired: true,
           error: err.message,
         };
@@ -348,18 +880,22 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
       return {
         ok: false,
         cache: null,
+        gradesCache: null,
         changeCount: 0,
         newChanges: [],
+        newGradeChanges: [],
         authExpired: false,
         error: err instanceof Error ? err.message : 'Không thể đồng bộ thời khóa biểu.',
       };
     } finally {
-      inFlightSync = null;
+      if (inFlightSync === runPromise) {
+        inFlightSync = null;
+      }
     }
-  };
+  })();
 
-  inFlightSync = run();
-  return inFlightSync;
+  inFlightSync = runPromise;
+  return runPromise;
 }
 
 export async function registerBackgroundSyncTask(): Promise<void> {
@@ -394,12 +930,13 @@ export async function logoutAndCleanup(): Promise<void> {
     }
   }
   await signOutGoogleSafely();
-  // Preserve studentId-scoped Audit, custom templates, waivers, draft plans, and watchlist across token expiry / logout
+  // Preserve studentId-scoped Audit, custom templates, waivers, draft plans, GPA simulations, and watchlist across token expiry / logout
   await Promise.all([
     clearAuthSession(),
     wipeSavedPassword(),
     saveLastAuthMethod(null),
     clearCachedTimetable(),
+    clearCachedGrades(),
     clearChangeHistory(),
     clearVolatileRegistrationCache(),
     setAuthExpiredNotified(false),
