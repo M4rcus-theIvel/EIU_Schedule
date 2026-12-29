@@ -10,6 +10,7 @@ import type {
   TimetableFieldDiff,
 } from '../types.ts';
 import { computeRemainingSemesterHint } from './earlyGradeResolver.ts';
+import { isExcludedTranscriptCourse, parseNullableCredits } from './excludedCourses.ts';
 import type {
   CourseGradeSource,
   EarlyPdfGradeEntry,
@@ -252,14 +253,24 @@ function resolveStatus(params: {
 function detectScale10Factor(grades: EiuGradesData | null): 10 | 100 {
   if (!grades?.ds_diem_hocky) return 10;
   for (const sem of grades.ds_diem_hocky) {
-    const term10 = parseGradeNumber(sem.dtb_hk_he10);
-    const cum10 = parseGradeNumber(sem.dtb_tich_luy_he_10);
-    if ((term10 !== null && term10 > 10.01) || (cum10 !== null && cum10 > 10.01)) {
-      return 100;
-    }
-    for (const item of sem.ds_diem_mon_hoc ?? []) {
+    const rawItems = sem.ds_diem_mon_hoc ?? [];
+    let hasVisibleCourse = false;
+    for (const item of rawItems) {
+      const code = extractRawCode(item);
+      if (!code) continue;
+      const altCode = normalizeCourseCode(String(item.ma_mon_tt ?? '').trim());
+      const rawCredits = parseNullableCredits(item.so_tin_chi, item.so_tin_chi_tt);
+      if (isExcludedTranscriptCourse({ code, altCode, credits: rawCredits })) continue;
+      hasVisibleCourse = true;
       const g10 = parseGradeNumber(item.diem_tk);
       if (g10 !== null && g10 > 10.01) {
+        return 100;
+      }
+    }
+    if (rawItems.length === 0 || hasVisibleCourse) {
+      const term10 = parseGradeNumber(sem.dtb_hk_he10);
+      const cum10 = parseGradeNumber(sem.dtb_tich_luy_he_10);
+      if ((term10 !== null && term10 > 10.01) || (cum10 !== null && cum10 > 10.01)) {
         return 100;
       }
     }
@@ -299,23 +310,29 @@ export function normalizeTranscript(
     const semesterName = String(sem.ten_hoc_ky ?? '').trim() || `HK ${semesterCode}`;
     const rawItems = sem.ds_diem_mon_hoc ?? [];
 
-    // Count normalized codes first so single occurrences never embed transient `nhom_to`
+    // Count normalized codes of non-excluded items only so single occurrences never embed transient `nhom_to`
     const codeCounts = new Map<string, number>();
     for (const item of rawItems) {
       const code = extractRawCode(item);
       if (!code) continue;
+      const altCode = normalizeCourseCode(String(item.ma_mon_tt ?? '').trim());
+      const rawCredits = parseNullableCredits(item.so_tin_chi, item.so_tin_chi_tt);
+      if (isExcludedTranscriptCourse({ code, altCode, credits: rawCredits })) continue;
       codeCounts.set(code, (codeCounts.get(code) ?? 0) + 1);
     }
 
     const courses: NormalizedTranscriptCourse[] = [];
+    // Preserve original `idx` across rawItems so multi-occurrence empty-group keys stay deterministic
     for (let idx = 0; idx < rawItems.length; idx++) {
       const item = rawItems[idx];
       const code = extractRawCode(item);
       if (!code) continue;
       const altCode = normalizeCourseCode(String(item.ma_mon_tt ?? '').trim());
+      const rawCredits = parseNullableCredits(item.so_tin_chi, item.so_tin_chi_tt);
+      if (isExcludedTranscriptCourse({ code, altCode, credits: rawCredits })) continue;
       const name = String(item.ten_mon ?? item.ten_mon_eg ?? code).trim() || code;
       const group = String(item.nhom_to ?? '').trim();
-      const credits = parseGradeNumber(item.so_tin_chi ?? item.so_tin_chi_tt) ?? 0;
+      const credits = rawCredits ?? 0;
       const grade10 = parseGradeNumber(item.diem_tk);
       const grade4 = parseGradeNumber(item.diem_tk_so);
       const letterGrade = String(item.diem_tk_chu ?? '').trim();
@@ -411,6 +428,8 @@ export function normalizeTranscript(
         bestStatusByCode.set(code, { status, credits });
       }
     }
+
+    if (courses.length === 0) continue;
 
     const semesterObj: NormalizedTranscriptSemester = {
       semesterCode,
@@ -876,7 +895,9 @@ export function simulateWhatIfGpa(
   const actualEarnedCredits = transcript.totalEarnedCredits;
   const scaleMultiplier = transcript.scale10Factor === 100 ? 10 : 1;
 
-  const overrideList = Object.values(sim.overrides ?? {});
+  const overrideList = Object.values(sim.overrides ?? {}).filter(
+    (ov) => !isExcludedTranscriptCourse({ code: ov.courseCode, credits: ov.credits }),
+  );
   const customList = (sim.customCourses ?? []).filter((c) => c.credits > 0);
   const activeSimCount = overrideList.length + customList.length;
 

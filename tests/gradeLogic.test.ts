@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  collectExcludedTranscriptKeys,
+  isExcludedActivityCourseCode,
+  isExcludedTranscriptCourse,
+  parseNullableCredits,
+} from '../src/grades/excludedCourses.ts';
+import {
   diffGradeChanges,
   filterGradeChangesForHistory,
   filterGradeChangesForPush,
@@ -361,4 +367,147 @@ test('simulateWhatIfGpa handles 0 overrides, failed F retake vs passed improveme
   });
   assert.equal(scale100Sim.projectedGpa10, 85); // (75 + 95) / 2 = 85.0
   assert.equal(scale100Sim.deltaGpa10, 10);
+});
+
+test('excluded 0-credit and activity/orientation courses are omitted safely without colliding with kept courses', () => {
+  // Credit parsing: preserves 0, falls back on placeholder strings
+  assert.equal(parseNullableCredits(0, 4), 0);
+  assert.equal(parseNullableCredits('0,0', 4), 0);
+  assert.equal(parseNullableCredits('', 4), 4);
+  assert.equal(parseNullableCredits('-', 4), 4);
+  assert.equal(parseNullableCredits('--', 4), 4);
+  assert.equal(parseNullableCredits(undefined, null), null);
+
+  // Safeguard code matching (strict on MET 100, prefix on ORI/FEXP/METH)
+  for (const code of ['MET 100', 'MET100', 'MET-100', 'MET 100A', 'ORI', 'ORI 100', 'ORI-100', 'FEXP', 'FEXP 101', 'METH', 'METH 100']) {
+    assert.equal(isExcludedActivityCourseCode(code), true, `Expected excluded: ${code}`);
+    assert.equal(isExcludedTranscriptCourse({ code, credits: null }), true);
+  }
+  for (const code of ['MET 201', 'MTH 171', 'PE 101', 'CSE 201', 'ORIGAMI']) {
+    assert.equal(isExcludedActivityCourseCode(code), false, `Expected kept: ${code}`);
+  }
+  assert.equal(isExcludedTranscriptCourse({ code: 'CSE 201', credits: null }), false);
+  assert.equal(isExcludedTranscriptCourse({ code: 'MET 201', credits: 3 }), false);
+  assert.equal(isExcludedTranscriptCourse({ code: 'PE 101', credits: 2 }), false);
+  assert.equal(isExcludedTranscriptCourse({ code: 'PE 100', credits: 0 }), true);
+
+  const grades: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20250,
+        ten_hoc_ky: 'Định hướng 2025',
+        dtb_hk_he10: '85',
+        ds_diem_mon_hoc: [
+          { ma_mon: 'ORI 100', ten_mon: 'Orientation', so_tin_chi: 0, diem_tk: '90', ket_qua: 1 },
+          { ma_mon: 'MET 100', ten_mon: 'Methods', so_tin_chi: '0,0', diem_tk: '85', ket_qua: 1 },
+        ],
+      },
+      {
+        hoc_ky: 20261,
+        ten_hoc_ky: 'HK1 2026-2027',
+        dtb_hk_he4: '3.50',
+        dtb_hk_he10: '8.50',
+        dtb_tich_luy_he_4: '3.50',
+        dtb_tich_luy_he_10: '8.50',
+        so_tin_chi_dat_hk: 4,
+        so_tin_chi_dat_tich_luy: 4,
+        ds_diem_mon_hoc: [
+          { ma_mon: 'FEXP', ten_mon: 'Field Exp', so_tin_chi: '-', so_tin_chi_tt: 0, ket_qua: null },
+          { ma_mon: 'METH 101', ten_mon: 'Method Seminar', so_tin_chi: null, ket_qua: 1 },
+          { ma_mon: 'PE 100', ten_mon: 'PE zero', nhom_to: '01', so_tin_chi: 0, diem_tk: '8', ket_qua: 1 },
+          { ma_mon: 'PE 100', ten_mon: 'PE two', nhom_to: '02', so_tin_chi: 2, diem_tk: '8', diem_tk_so: '3.3', diem_tk_chu: 'B+', ket_qua: 1 },
+          { ma_mon: 'CSE 201', ten_mon: 'DSA', so_tin_chi: '-', so_tin_chi_tt: 4, diem_tk: '8.5', diem_tk_so: '3.7', diem_tk_chu: 'A-', ket_qua: 1 },
+        ],
+      },
+    ],
+  };
+
+  const tr = normalizeTranscript(grades);
+  // Entire 0-TC orientation semester is omitted AND its 85/90 scores do NOT flip scale10Factor to 100
+  assert.deepEqual(tr.semesters.map((s) => s.semesterCode), ['20261']);
+  assert.equal(tr.scale10Factor, 10);
+  assert.equal(tr.totalCourseCount, 2);
+  assert.equal(tr.passedCount, 2);
+  assert.equal(tr.waitingCount, 0);
+  assert.equal(tr.failedCount, 0);
+  assert.deepEqual(
+    tr.semesters[0].courses.map((c) => c.courseKey),
+    ['20261::PE 100', '20261::CSE 201'],
+  );
+
+  // Diff ignores updates on excluded 0-TC / activity rows completely
+  const prevNoAct: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20261,
+        ten_hoc_ky: 'HK1 2026-2027',
+        ds_diem_mon_hoc: [
+          { ma_mon: 'PE 100', ten_mon: 'PE two', nhom_to: '02', so_tin_chi: 2, diem_tk: '8', diem_tk_so: '3.3', diem_tk_chu: 'B+', ket_qua: 1 },
+          { ma_mon: 'CSE 201', ten_mon: 'DSA', so_tin_chi: 4, diem_tk: '8.5', diem_tk_so: '3.7', diem_tk_chu: 'A-', ket_qua: 1 },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(diffGradeChanges(prevNoAct, grades), []);
+
+  // What-If GPA simulator ignores stale overrides for MET 100 or 0-TC courses
+  const staleSim = simulateWhatIfGpa(tr, {
+    overrides: {
+      '20250::MET 100': {
+        targetKey: '20250::MET 100',
+        courseCode: 'MET 100',
+        courseName: 'Methods',
+        credits: 4,
+        mode: 'pending',
+        letterGrade: 'A',
+        grade10: 9.5,
+        grade4: 4.0,
+      },
+      '20261::PE 100::01': {
+        targetKey: '20261::PE 100::01',
+        courseCode: 'PE 100',
+        courseName: 'PE zero',
+        credits: 0,
+        mode: 'pending',
+        letterGrade: 'A',
+        grade10: 9.5,
+        grade4: 4.0,
+      },
+    },
+    customCourses: [],
+  });
+  assert.equal(staleSim.activeSimCount, 0);
+  assert.equal(staleSim.projectedGpa4, 3.5);
+
+  // Key collision test (a): same semester PE 100 (0 TC, 01) + PE 100 (2 TC, 02)
+  const excludedKeys = collectExcludedTranscriptKeys(grades);
+  assert.equal(excludedKeys.courseKeys.has('20261::PE 100'), false);
+  assert.equal(excludedKeys.courseKeys.has('20261::PE 100::01'), true);
+  assert.equal(excludedKeys.onlyExcludedCodes.has('PE 100'), false);
+  assert.equal(excludedKeys.onlyExcludedCodes.has('ORI 100'), true);
+  assert.equal(excludedKeys.onlyExcludedCodes.has('MET 100'), true);
+
+  // Index-shift collision test (b): excluded at idx=0 followed by two kept empty-group rows at idx=1 and idx=2
+  const shiftGrades: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20261,
+        ds_diem_mon_hoc: [
+          { ma_mon: 'LAB 101', so_tin_chi: 0, nhom_to: '' },
+          { ma_mon: 'LAB 101', so_tin_chi: 2, nhom_to: '', diem_tk: '8', diem_tk_so: '3.3', diem_tk_chu: 'B+', ket_qua: 1 },
+          { ma_mon: 'LAB 101', so_tin_chi: 2, nhom_to: '', diem_tk: '9', diem_tk_so: '4.0', diem_tk_chu: 'A', ket_qua: 1 },
+        ],
+      },
+    ],
+  };
+  const shiftTr = normalizeTranscript(shiftGrades);
+  assert.deepEqual(
+    shiftTr.semesters[0].courses.map((c) => c.courseKey),
+    ['20261::LAB 101::1', '20261::LAB 101::2'],
+  );
+  const shiftExcluded = collectExcludedTranscriptKeys(shiftGrades);
+  assert.equal(shiftExcluded.courseKeys.has('20261::LAB 101::1'), false);
+  assert.equal(shiftExcluded.courseKeys.has('20261::LAB 101::2'), false);
+  assert.equal(shiftExcluded.courseKeys.has('20261::LAB 101::0'), true);
+  assert.equal(shiftExcluded.onlyExcludedCodes.has('LAB 101'), false);
 });

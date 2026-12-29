@@ -332,3 +332,45 @@ test('analyzeHiddenGradeDiscrepancies does not false-positive on balanced semest
   const tr = normalizeTranscript(balanced, null);
   assert.equal(tr.semesters[0].hiddenGradeHint, null);
 });
+
+test('early grade discrepancy analyzer and PDF matcher ignore 0-credit and activity courses', () => {
+  const portalData: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20261,
+        ten_hoc_ky: 'HK1 2026-2027',
+        dtb_hk_he4: '3.00',
+        so_tin_chi_dat_hk: 4,
+        ds_diem_mon_hoc: [
+          { ma_mon: 'CSE 201', ten_mon: 'DSA', so_tin_chi: 4, diem_tk_so: '3.0', diem_tk_chu: 'B', ket_qua: 1 },
+          { ma_mon: 'MET 100', ten_mon: 'Methods', so_tin_chi: 0 },
+          { ma_mon: 'ORI 100', ten_mon: 'Orientation', so_tin_chi: null },
+          { ma_mon: 'FEXP', ten_mon: 'Field Exp', so_tin_chi: 0 },
+          { ma_mon: 'METH 100', ten_mon: 'Seminar', so_tin_chi: 0 },
+        ],
+      },
+      {
+        hoc_ky: 20250,
+        ten_hoc_ky: 'Định hướng',
+        dtb_hk_he4: '4.00',
+        so_tin_chi_dat_hk: 2,
+        ds_diem_mon_hoc: [
+          { ma_mon: 'ORI 100', ten_mon: 'Orientation', so_tin_chi: 0 },
+        ],
+      },
+    ],
+  };
+
+  assert.equal(analyzeHiddenGradeDiscrepancies(portalData, null).needsPdfFetch, false);
+  const matched = matchPdfRowsToHiddenCourses(
+    portalData,
+    [
+      { termTag: '10.26', code: 'MET 100', rawTitle: 'Methods', letterGrade: 'P', attemptedCredits: 0, earnedCredits: 0, qualityPoints: 0, grade4: null, isGraded: true },
+      { termTag: '10.26', code: 'ORI 100', rawTitle: 'Orientation', letterGrade: 'A', attemptedCredits: 0, earnedCredits: 0, qualityPoints: 0, grade4: 4.0, isGraded: true },
+      { termTag: '10.26', code: 'FEXP', rawTitle: 'Field Exp', letterGrade: 'P', attemptedCredits: 0, earnedCredits: 0, qualityPoints: 0, grade4: null, isGraded: true },
+      { termTag: '10.26', code: 'METH 100', rawTitle: 'Seminar', letterGrade: 'P', attemptedCredits: 0, earnedCredits: 0, qualityPoints: 0, grade4: null, isGraded: true },
+    ],
+    '2026-12-30T02:00:00Z',
+  );
+  assert.deepEqual(matched, {});
+});

@@ -43,7 +43,9 @@ import {
 import { AmbientBackdrop, GlassSurface } from './src/components/LiquidGlass.tsx';
 import { RegistrationHubView } from './src/components/registration/RegistrationHubView.tsx';
 import { WeekAgendaView } from './src/components/WeekAgendaView.tsx';
+import { collectExcludedTranscriptKeys, isExcludedActivityCourseCode } from './src/grades/excludedCourses.ts';
 import type { CachedGrades } from './src/grades/types.ts';
+import { normalizeCourseCode } from './src/registration/builtInAuditPresets.ts';
 import {
   EIU_FORGET_PASS_URL,
   GoogleAudienceRejectedError,
@@ -817,35 +819,57 @@ export default function App() {
     [sessions, selectedDate],
   );
   const weekDates = useMemo(() => getWeekDatesFromYmd(selectedDate), [selectedDate]);
+  const excludedGradeHistoryKeys = useMemo(
+    () => collectExcludedTranscriptKeys(gradesCache?.data ?? null),
+    [gradesCache],
+  );
+  const visibleChangeHistory = useMemo(
+    () =>
+      changeHistory.filter((item) => {
+        if (item.category !== 'grade') return true;
+        if (isExcludedActivityCourseCode(item.subjectCode)) return false;
+        if (item.courseKey && excludedGradeHistoryKeys.courseKeys.has(item.courseKey)) {
+          return false;
+        }
+        if (!item.courseKey) {
+          const normCode = normalizeCourseCode(item.subjectCode);
+          if (normCode && excludedGradeHistoryKeys.onlyExcludedCodes.has(normCode)) {
+            return false;
+          }
+        }
+        return true;
+      }),
+    [changeHistory, excludedGradeHistoryKeys],
+  );
   const unreadCount = useMemo(
-    () => changeHistory.reduce((sum, item) => sum + (item.read ? 0 : 1), 0),
-    [changeHistory],
+    () => visibleChangeHistory.reduce((sum, item) => sum + (item.read ? 0 : 1), 0),
+    [visibleChangeHistory],
   );
   const unreadTimetableCount = useMemo(
     () =>
-      changeHistory.reduce(
+      visibleChangeHistory.reduce(
         (sum, item) => sum + (!item.read && item.category !== 'grade' ? 1 : 0),
         0,
       ),
-    [changeHistory],
+    [visibleChangeHistory],
   );
   const unreadGradeCount = useMemo(
     () =>
-      changeHistory.reduce(
+      visibleChangeHistory.reduce(
         (sum, item) => sum + (!item.read && item.category === 'grade' ? 1 : 0),
         0,
       ),
-    [changeHistory],
+    [visibleChangeHistory],
   );
   const unreadGradeCourseKeys = useMemo(() => {
     const keys = new Set<string>();
-    for (const item of changeHistory) {
+    for (const item of visibleChangeHistory) {
       if (!item.read && item.category === 'grade' && item.courseKey) {
         keys.add(item.courseKey);
       }
     }
     return keys;
-  }, [changeHistory]);
+  }, [visibleChangeHistory]);
 
   const dayIndicators = useMemo(() => {
     const map = new Map<string, { hasClass: boolean; hasMakeup: boolean }>();
@@ -1817,7 +1841,7 @@ export default function App() {
         {/* Change History Modal */}
         <ChangeHistoryModal
           visible={historyOpen}
-          items={changeHistory}
+          items={visibleChangeHistory}
           theme={theme}
           initialFilter={historyInitialFilter}
           onClose={() => setHistoryOpen(false)}

@@ -1,4 +1,5 @@
 import * as XLSX from 'xlsx';
+import { isExcludedTranscriptCourse, parseNullableCredits } from '../grades/excludedCourses.ts';
 import { formatDateInHoChiMinh } from '../timetableLogic.ts';
 import type { ClassSession } from '../types.ts';
 import {
@@ -309,7 +310,9 @@ export function buildAuditFromAaoCtdt(
     for (const item of items) {
       const code = normalizeCourseCode(item.ma_mon ?? '');
       if (!code) continue;
-      const credits = toNullableNumber(item.so_tin_chi ?? item.so_tin_chi_hp) ?? 0;
+      const rawCredits = parseNullableCredits(item.so_tin_chi, item.so_tin_chi_hp);
+      if (isExcludedTranscriptCourse({ code, credits: rawCredits })) continue;
+      const credits = rawCredits ?? 0;
       const advisoryRaw = CIT_LEGACY_ADVISORY_PREREQS[code] ?? '';
       const row: AuditCourseRow = {
         code,
@@ -418,6 +421,28 @@ export function summarizeTranscriptGpa(grades: EiuGradesData | null): Transcript
   );
 
   for (const sem of sortedSems) {
+    const rawItems = sem.ds_diem_mon_hoc ?? [];
+    const hadAnyCodedItem = rawItems.some((it) =>
+      Boolean(normalizeCourseCode(it.ma_mon ?? it.ma_mon_hoc ?? '')),
+    );
+    const visibleItems: Array<{
+      item: EiuGradeCourseItem;
+      code: string;
+      altCode: string;
+      credits: number;
+    }> = [];
+    for (const item of rawItems) {
+      const code = normalizeCourseCode(item.ma_mon ?? item.ma_mon_hoc ?? '');
+      if (!code) continue;
+      const altCode = normalizeCourseCode(item.ma_mon_tt ?? '');
+      const rawCredits = parseNullableCredits(item.so_tin_chi, item.so_tin_chi_tt);
+      if (isExcludedTranscriptCourse({ code, altCode, credits: rawCredits })) continue;
+      visibleItems.push({ item, code, altCode, credits: rawCredits ?? 0 });
+    }
+    if (hadAnyCodedItem && visibleItems.length === 0) {
+      continue;
+    }
+
     const semesterCode = String(sem.hoc_ky ?? '').trim();
     const semesterName = String(sem.ten_hoc_ky ?? '').trim() || `HK ${semesterCode}`;
     const termGpa4 = toNullableNumber(sem.dtb_hk_he4);
@@ -444,11 +469,7 @@ export function summarizeTranscriptGpa(grades: EiuGradesData | null): Transcript
       if (cumEarnedCredits !== null) officialCredits = cumEarnedCredits;
     }
 
-    for (const item of sem.ds_diem_mon_hoc ?? []) {
-      const code = normalizeCourseCode(item.ma_mon ?? item.ma_mon_hoc ?? '');
-      if (!code) continue;
-      const altCode = normalizeCourseCode(item.ma_mon_tt ?? '');
-      const credits = toNullableNumber(item.so_tin_chi ?? item.so_tin_chi_tt) ?? 0;
+    for (const { item, code, altCode, credits } of visibleItems) {
       const grade10 = toNullableNumber(item.diem_tk);
       const grade4 = toNullableNumber(item.diem_tk_so);
       const letterGrade = String(item.diem_tk_chu ?? '').trim();
@@ -564,7 +585,9 @@ function buildGradeLookup(grades: EiuGradesData | null): Map<string, NormalizedG
       const code = normalizeCourseCode(item.ma_mon ?? item.ma_mon_hoc ?? '');
       if (!code) continue;
       const altCode = normalizeCourseCode(item.ma_mon_tt ?? '');
-      const credits = toNullableNumber(item.so_tin_chi ?? item.so_tin_chi_tt) ?? 0;
+      const rawCredits = parseNullableCredits(item.so_tin_chi, item.so_tin_chi_tt);
+      if (isExcludedTranscriptCourse({ code, altCode, credits: rawCredits })) continue;
+      const credits = rawCredits ?? 0;
       const grade10 = toNullableNumber(item.diem_tk);
       const grade4 = toNullableNumber(item.diem_tk_so);
       const letterGrade = String(item.diem_tk_chu ?? '').trim();

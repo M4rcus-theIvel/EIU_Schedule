@@ -10,6 +10,7 @@
     "src/timetableLogic.ts",
     "src/secureChunking.ts",
     "src/grades/types.ts",
+    "src/grades/excludedCourses.ts",
     "src/grades/pdfTranscriptParser.ts",
     "src/grades/earlyGradeResolver.ts",
     "src/grades/gradeLogic.ts",

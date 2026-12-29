@@ -1,4 +1,5 @@
 import { SheetBuilder, packXlsxSheets } from '../registration/xlsxBuilder.ts';
+import { isExcludedTranscriptCourse } from './excludedCourses.ts';
 import type {
   GpaSimulationResult,
   GpaSimulationState,
@@ -256,8 +257,21 @@ export function buildStyledGradesXlsxBytes(input: GradesExportInput): Uint8Array
     { name: 'Danh sach mon & GPA', xml: s2.toXml() },
   ];
 
-  // ===== Optional Sheet 3: GPA Simulation (only when activeSimCount > 0) =====
-  if (simulation && simulation.result.activeSimCount > 0) {
+  const visibleOverrides = simulation
+    ? Object.values(simulation.state.overrides ?? {}).filter(
+        (ov) => !isExcludedTranscriptCourse({ code: ov.courseCode, credits: ov.credits }),
+      )
+    : [];
+  const visibleCustomCourses = simulation
+    ? (simulation.state.customCourses ?? []).filter((c) => c.credits > 0)
+    : [];
+
+  // ===== Optional Sheet 3: GPA Simulation (only when activeSimCount > 0 and visible rows remain) =====
+  if (
+    simulation &&
+    simulation.result.activeSimCount > 0 &&
+    visibleOverrides.length + visibleCustomCourses.length > 0
+  ) {
     const res = simulation.result;
     const s3 = new SheetBuilder([20, 14, 34, 8, 12, 12, 12]);
     s3.addMergedRow('GIẢ LẬP TÍNH THỬ GPA TÍCH LŨY (WHAT-IF)', 7, 1, 26);
@@ -331,7 +345,7 @@ export function buildStyledGradesXlsxBytes(input: GradesExportInput): Uint8Array
     );
 
     const ignoredSet = new Set(res.ignoredLowerImprovementCodes);
-    for (const ov of Object.values(simulation.state.overrides)) {
+    for (const ov of visibleOverrides) {
       const style = ignoredSet.has(ov.courseCode) ? 18 : ov.mode === 'retake' ? 12 : 14;
       const numStyle = ignoredSet.has(ov.courseCode) ? 19 : ov.mode === 'retake' ? 13 : 15;
       s3.addRow([
@@ -352,7 +366,7 @@ export function buildStyledGradesXlsxBytes(input: GradesExportInput): Uint8Array
         { value: ov.grade4, style: numStyle },
       ]);
     }
-    for (const custom of simulation.state.customCourses) {
+    for (const custom of visibleCustomCourses) {
       s3.addRow([
         { value: 'Môn dự kiến kỳ tới', style: 8 },
         { value: 'DỰ KIẾN', style: 8 },

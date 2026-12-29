@@ -160,3 +160,74 @@ test('buildStyledGradesXlsxBytes generates valid 2-sheet Excel without simulatio
   assert.equal(s3Rows[3]?.[1], 3.5);
   assert.equal(s3Rows[3]?.[2], simResult.projectedGpa4);
 });
+
+test('buildStyledGradesXlsxBytes omits 0-credit semesters and stale excluded overrides from Sheet 3', () => {
+  const grades: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20250,
+        ten_hoc_ky: 'Định hướng 0 TC',
+        ds_diem_mon_hoc: [
+          { ma_mon: 'ORI 100', ten_mon: 'Orientation', so_tin_chi: 0, diem_tk_chu: 'P', ket_qua: 1 },
+        ],
+      },
+      {
+        hoc_ky: 20261,
+        ten_hoc_ky: 'HK1 2026-2027',
+        dtb_hk_he4: '3.70',
+        so_tin_chi_dat_hk: 4,
+        ds_diem_mon_hoc: [
+          { ma_mon: 'CSE 201', ten_mon: 'DSA', so_tin_chi: 4, diem_tk: '8.5', diem_tk_so: '3.7', diem_tk_chu: 'A-', ket_qua: 1 },
+          { ma_mon: 'MET 100', ten_mon: 'Methods', so_tin_chi: 0, diem_tk_chu: 'P', ket_qua: 1 },
+        ],
+      },
+    ],
+  };
+
+  const transcript = normalizeTranscript(grades);
+  const staleSimState: GpaSimulationState = {
+    overrides: {
+      '20261::MET 100': {
+        targetKey: '20261::MET 100',
+        courseCode: 'MET 100',
+        courseName: 'Methods',
+        credits: 4,
+        mode: 'pending',
+        letterGrade: 'A',
+        grade10: 9.5,
+        grade4: 4.0,
+      },
+      '20261::PE 100': {
+        targetKey: '20261::PE 100',
+        courseCode: 'PE 100',
+        courseName: 'PE zero',
+        credits: 0,
+        mode: 'pending',
+        letterGrade: 'A',
+        grade10: 9.5,
+        grade4: 4.0,
+      },
+    },
+    customCourses: [],
+  };
+  const bytes = buildStyledGradesXlsxBytes({
+    transcript,
+    studentId: '2431200164',
+    studentName: 'Student',
+    // Even if a direct caller passes activeSimCount > 0, excluded overrides must not emit Sheet 3
+    simulation: {
+      state: staleSimState,
+      result: { ...simulateWhatIfGpa(transcript, staleSimState), activeSimCount: 2 },
+    },
+    exportedAtIso: '2026-12-30T02:00:00Z',
+  });
+
+  const xlsx = getXlsx();
+  const strFromU8 = getStrFromU8();
+  const files = assertOoxmlInvariants(bytes, 2);
+  const wb = xlsx.read(bytes, { type: 'array' });
+  assert.deepEqual(wb.SheetNames, ['Bang diem theo HK', 'Danh sach mon & GPA']);
+  assert.equal(strFromU8(files['xl/worksheets/sheet1.xml']).includes('ORI 100'), false);
+  assert.equal(strFromU8(files['xl/worksheets/sheet1.xml']).includes('MET 100'), false);
+  assert.equal(strFromU8(files['xl/worksheets/sheet1.xml']).includes('Định hướng 0 TC'), false);
+});

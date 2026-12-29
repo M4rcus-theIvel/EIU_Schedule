@@ -553,10 +553,16 @@ export function GradesTabView({
       {transcript.totalCourseCount === 0 ? (
         <GlassSurface theme={theme} variant="card" radius={24} contentStyle={styles.emptyCard}>
           <Text style={[styles.emptyTitle, { color: theme.textPrimary }]}>
-            {syncing ? 'Đang tải bảng điểm từ cổng AAO...' : 'Chưa có dữ liệu bảng điểm'}
+            {syncing
+              ? 'Đang tải bảng điểm từ cổng AAO...'
+              : gradesCache
+                ? 'Chưa có môn học tính tín chỉ trên bảng điểm'
+                : 'Chưa có dữ liệu bảng điểm'}
           </Text>
           <Text style={[styles.emptySub, { color: theme.textMuted }]}>
-            Kéo xuống để đồng bộ điểm trực tiếp từ aao.eiu.edu.vn. Khi đã tải xong, bảng điểm sẽ tự động lưu offline trên máy.
+            {gradesCache
+              ? `Đã đồng bộ lúc ${formatSyncedAt(gradesCache.lastSyncedAt)} — các học phần sinh hoạt / điều kiện 0 TC được ẩn tự động.`
+              : 'Kéo xuống để đồng bộ điểm trực tiếp từ aao.eiu.edu.vn. Khi đã tải xong, bảng điểm sẽ tự động lưu offline trên máy.'}
           </Text>
           {!syncing ? (
             <Pressable

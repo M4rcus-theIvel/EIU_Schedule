@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as XLSX from 'xlsx';
 import {
+  buildAuditFromAaoCtdt,
   isWaitingCourseEstimatedPass,
   listAuditWorkbookSheets,
   parseAuditWorkbook,
@@ -359,4 +360,51 @@ test('reconcileAudit models 2431200164 PM estimated-pass overrides and coupled s
   assert.deepEqual(byCodeOff.get('CSE 202')?.blockedReasons, [
     'Thiếu CSE 201 (đợi điểm - đang tắt ước lượng Pass)',
   ]);
+});
+
+test('summarizeTranscriptGpa and buildAuditFromAaoCtdt ignore 0-credit and activity courses', () => {
+  const freshmanGrades: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20261,
+        ten_hoc_ky: 'HK1 2026-2027',
+        dtb_hk_he4: '0',
+        dtb_tich_luy_he_4: '0',
+        dtb_tich_luy_he_10: '0',
+        so_tin_chi_dat_tich_luy: 0,
+        ds_diem_mon_hoc: [
+          { ma_mon: 'ORI 100', ten_mon: 'Orientation', so_tin_chi: 0, diem_tk_chu: 'P', ket_qua: 1 },
+          { ma_mon: 'MET 100', ten_mon: 'Methods', so_tin_chi: 0, diem_tk_chu: 'P', ket_qua: 1 },
+        ],
+      },
+    ],
+  };
+
+  const summary = summarizeTranscriptGpa(freshmanGrades);
+  assert.equal(summary.cumulativeGpa4, null);
+  assert.equal(summary.cumulativeGpa10, null);
+  assert.equal(summary.gpaSource, 'none');
+  assert.equal(summary.passedCourseCount, 0);
+  assert.equal(summary.totalEarnedCreditsAao, null);
+  assert.deepEqual(summary.semesters, []);
+
+  const audit = buildAuditFromAaoCtdt(
+    {
+      ds_CTDT_hocky: [
+        {
+          hoc_ky: 1,
+          ten_hoc_ky: 'HK1',
+          ds_CTDT_mon_hoc: [
+            { ma_mon: 'ORI 100', ten_mon: 'Orientation', so_tin_chi: 0, mon_bat_buoc: 1 },
+            { ma_mon: 'MET 100', ten_mon: 'Methods', so_tin_chi: null, mon_bat_buoc: 1 },
+            { ma_mon: 'FEXP 100', ten_mon: 'Field Exp', so_tin_chi: 0, mon_bat_buoc: 1 },
+            { ma_mon: 'CSE 100', ten_mon: 'Intro CS', so_tin_chi: 4, mon_bat_buoc: 1 },
+          ],
+        },
+      ],
+    },
+    '2631200001',
+  );
+  const codes = audit.blocks.flatMap((b) => b.courses.map((c) => c.code));
+  assert.deepEqual(codes, ['CSE 100']);
 });

@@ -3,6 +3,7 @@ import {
   normalizeCourseCode,
 } from '../registration/builtInAuditPresets.ts';
 import type { EiuGradeCourseItem, EiuGradesData } from '../registration/types.ts';
+import { isExcludedTranscriptCourse, parseNullableCredits } from './excludedCourses.ts';
 import type { ParsedPdfTranscriptRow } from './pdfTranscriptParser.ts';
 import type {
   DeducedHiddenGradeHint,
@@ -99,17 +100,23 @@ function buildRawSemesters(data: EiuGradesData | null): RawSemesterLite[] {
     for (const item of rawItems) {
       const code = normalizeCourseCode(String(item.ma_mon ?? item.ma_mon_hoc ?? '').trim());
       if (!code) continue;
+      const altCode = normalizeCourseCode(String(item.ma_mon_tt ?? '').trim());
+      const rawCredits = parseNullableCredits(item.so_tin_chi, item.so_tin_chi_tt);
+      if (isExcludedTranscriptCourse({ code, altCode, credits: rawCredits })) continue;
       codeCounts.set(code, (codeCounts.get(code) ?? 0) + 1);
     }
 
     const courses: RawCourseLite[] = [];
+    // Preserve original `idx` across rawItems so multi-occurrence empty-group keys match normalizeTranscript
     for (let idx = 0; idx < rawItems.length; idx++) {
       const item = rawItems[idx];
       const code = normalizeCourseCode(String(item.ma_mon ?? item.ma_mon_hoc ?? '').trim());
       if (!code) continue;
       const altCode = normalizeCourseCode(String(item.ma_mon_tt ?? '').trim());
+      const rawCredits = parseNullableCredits(item.so_tin_chi, item.so_tin_chi_tt);
+      if (isExcludedTranscriptCourse({ code, altCode, credits: rawCredits })) continue;
       const group = String(item.nhom_to ?? '').trim();
-      const credits = parseNum(item.so_tin_chi ?? item.so_tin_chi_tt) ?? 0;
+      const credits = rawCredits ?? 0;
       const grade10 = parseNum(item.diem_tk);
       const grade4 = parseNum(item.diem_tk_so);
       const letterUpper = String(item.diem_tk_chu ?? '').trim().toUpperCase();
@@ -171,6 +178,8 @@ function buildRawSemesters(data: EiuGradesData | null): RawSemesterLite[] {
         isGpaCounted,
       });
     }
+
+    if (courses.length === 0) continue;
 
     out.push({
       semesterCode,

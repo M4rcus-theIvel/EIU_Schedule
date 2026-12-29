@@ -1,8 +1,8 @@
 {
   "App.tsx": {
-    "mtime": 1798569424.5226166,
-    "seen": 1798569484.9188275,
-    "ast_hash": "e915dcb37f4a3b4c7d4d8e00cdb0350c",
+    "mtime": 1798571994.033799,
+    "seen": 1798572083.648473,
+    "ast_hash": "c627abc4d461af22b22002fd99b51d84",
     "semantic_hash": ""
   },
   "app.config.js": {
@@ -78,9 +78,9 @@
     "semantic_hash": ""
   },
   "tsconfig.test.json": {
-    "mtime": 1798569424.6321862,
-    "seen": 1798569484.918929,
-    "ast_hash": "3b359028f3af602fb253692d7da5d57f",
+    "mtime": 1798571968.313002,
+    "seen": 1798572083.6485791,
+    "ast_hash": "00eff980c2317a17e22b7a3abe09b1f6",
     "semantic_hash": ""
   },
   "README.md": {
@@ -264,9 +264,9 @@
     "semantic_hash": ""
   },
   "src/registration/auditParser.ts": {
-    "mtime": 1798473584.3842018,
-    "seen": 1798473710.645689,
-    "ast_hash": "f0640255f5ef6fb309daa5fe49daf28f",
+    "mtime": 1798571968.186049,
+    "seen": 1798572083.6485388,
+    "ast_hash": "1de4fc4f9bba8864b99a0c291ae2557f",
     "semantic_hash": ""
   },
   "src/registration/builtInAuditPresets.ts": {
@@ -318,9 +318,9 @@
     "semantic_hash": ""
   },
   "tests/auditParser.test.ts": {
-    "mtime": 1798473679.694238,
-    "seen": 1798473710.645711,
-    "ast_hash": "c7db91fdfedbfe5d81e59f5474b1cdc7",
+    "mtime": 1798572000.1330032,
+    "seen": 1798572083.6485636,
+    "ast_hash": "6e76fa853151630551fcc440bc81b6dd",
     "semantic_hash": ""
   },
   "tests/builtInAuditPresets.test.ts": {
@@ -354,21 +354,21 @@
     "semantic_hash": ""
   },
   "src/components/GradesTabView.tsx": {
-    "mtime": 1798569460.6440463,
-    "seen": 1798569484.9188519,
-    "ast_hash": "8f4729d93e41b6a73029bb97bf653b88",
+    "mtime": 1798571973.7767184,
+    "seen": 1798572083.6484988,
+    "ast_hash": "213b34ff88b6549f09b3f7d5dbf39c4d",
     "semantic_hash": ""
   },
   "src/grades/gradeExporter.ts": {
-    "mtime": 1798569414.133247,
-    "seen": 1798569484.9188788,
-    "ast_hash": "d6055ed1c3dbe1c90f60edd7683ad5e9",
+    "mtime": 1798571968.051448,
+    "seen": 1798572083.648528,
+    "ast_hash": "abe11e843b3a83b175253efbccb59c27",
     "semantic_hash": ""
   },
   "src/grades/gradeLogic.ts": {
-    "mtime": 1798569414.0172715,
-    "seen": 1798569484.9188802,
-    "ast_hash": "3c539dcd62c07bfd748868e091b089af",
+    "mtime": 1798571967.781883,
+    "seen": 1798572083.6485298,
+    "ast_hash": "9695f025c165b937e985b70bd0f5adaf",
     "semantic_hash": ""
   },
   "src/grades/types.ts": {
@@ -384,21 +384,21 @@
     "semantic_hash": ""
   },
   "tests/gradeExporter.test.ts": {
-    "mtime": 1798567342.1339045,
-    "seen": 1798567401.5890033,
-    "ast_hash": "d169facedc8f63ac7fbb20b61bf4897f",
+    "mtime": 1798571994.4198596,
+    "seen": 1798572083.6485686,
+    "ast_hash": "ce9c48544a7bd063e34afdb4ccf1c542",
     "semantic_hash": ""
   },
   "tests/gradeLogic.test.ts": {
-    "mtime": 1798567342.0242999,
-    "seen": 1798567401.5890043,
-    "ast_hash": "1213d7163bd594c5b042d26daefeb7b8",
+    "mtime": 1798572033.816311,
+    "seen": 1798572083.64857,
+    "ast_hash": "238f3134c5aa2807817471d43b408fc7",
     "semantic_hash": ""
   },
   "src/grades/earlyGradeResolver.ts": {
-    "mtime": 1798569381.0722356,
-    "seen": 1798569484.918877,
-    "ast_hash": "8f579d39b2ffdab0b985c0ef1be4a38c",
+    "mtime": 1798571967.9083812,
+    "seen": 1798572083.6485245,
+    "ast_hash": "5c9be194eb89d2d8db66d3b922e8597b",
     "semantic_hash": ""
   },
   "src/grades/pdfTranscriptParser.ts": {
@@ -408,9 +408,15 @@
     "semantic_hash": ""
   },
   "tests/earlyGrades.test.ts": {
-    "mtime": 1798569490.285207,
-    "seen": 1798569554.066634,
-    "ast_hash": "5953f983620d9731e8e9418de907f922",
+    "mtime": 1798571994.2930717,
+    "seen": 1798572083.648567,
+    "ast_hash": "fd56527657c8d8e0bfe41d4b8af5c92d",
+    "semantic_hash": ""
+  },
+  "src/grades/excludedCourses.ts": {
+    "mtime": 1798572053.5408213,
+    "seen": 1798572083.6485264,
+    "ast_hash": "0a8948c3d4e0a2f6fa5dfe9c136761cb",
     "semantic_hash": ""
   },
   "package-lock.json": {
