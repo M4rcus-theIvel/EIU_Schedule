@@ -1,3 +1,4 @@
+import { parseNullableCredits } from './grades/excludedCourses.ts';
 import { encodeBytesBase64 } from './secureChunking.ts';
 import type {
   AuthMethod,
@@ -575,6 +576,7 @@ export function normalizeTimetableResponse(data: EiuTimetableData): ClassSession
       const dayOfWeek =
         parsedThu !== null && parsedThu >= 2 && parsedThu <= 8 ? parsedThu : getDayOfWeekFromYmd(date);
 
+      const rawCredits = parseNullableCredits(raw.so_tin_chi);
       bySessionId.set(sessionId, {
         sessionId,
         courseGroupKey,
@@ -595,6 +597,7 @@ export function normalizeTimetableResponse(data: EiuTimetableData): ClassSession
         cancelReason: (raw.ly_do_nghi_day ?? '').trim(),
         onlineLink: normalizeOnlineLink(raw.link_hoc_online),
         note: (raw.gc_kqdk ?? '').trim(),
+        ...(rawCredits !== null ? { credits: rawCredits } : {}),
       });
     }
   }

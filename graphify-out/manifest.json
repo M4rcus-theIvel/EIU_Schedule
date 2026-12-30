@@ -1,14 +1,14 @@
 {
   "App.tsx": {
-    "mtime": 1798571994.033799,
-    "seen": 1798572083.648473,
-    "ast_hash": "c627abc4d461af22b22002fd99b51d84",
+    "mtime": 1798626911.0607367,
+    "seen": 1798627043.753417,
+    "ast_hash": "2207413388ea59770ecefb8da26cf3f5",
     "semantic_hash": ""
   },
   "app.config.js": {
-    "mtime": 1798475871.9930968,
-    "seen": 1798567401.5889297,
-    "ast_hash": "339fa34eca0a983b7e9a59000d9210e3",
+    "mtime": 1798626759.3120065,
+    "seen": 1798627043.7534199,
+    "ast_hash": "623d0ed134bc855b42e81b6666b6b798",
     "semantic_hash": ""
   },
   "eas.json": {
@@ -24,21 +24,21 @@
     "semantic_hash": ""
   },
   "package.json": {
-    "mtime": 1798569424.7544336,
-    "seen": 1798569484.9188383,
-    "ast_hash": "1d6fa9023094c85ddccf286971849478",
+    "mtime": 1798626758.8646083,
+    "seen": 1798627043.7534277,
+    "ast_hash": "9c9896af8849fe10921bd007d3915c8c",
     "semantic_hash": ""
   },
   "src/eiuApi.ts": {
-    "mtime": 1798470767.2092292,
-    "seen": 1798471021.1672409,
-    "ast_hash": "ce43b86b03b85da4947cd4d19bc15c72",
+    "mtime": 1798626717.8313708,
+    "seen": 1798627043.753458,
+    "ast_hash": "00a41829ed47fa177d8aabb3225eb568",
     "semantic_hash": ""
   },
   "src/notificationsAndSync.ts": {
-    "mtime": 1798569414.3884463,
-    "seen": 1798569484.9188848,
-    "ast_hash": "59401474107a2daf2cde5e8d0df87890",
+    "mtime": 1798626740.8827422,
+    "seen": 1798627043.7534797,
+    "ast_hash": "9639056979f5192a373cb229b3060fdd",
     "semantic_hash": ""
   },
   "src/secureChunking.ts": {
@@ -48,27 +48,27 @@
     "semantic_hash": ""
   },
   "src/storage.ts": {
-    "mtime": 1798569414.269508,
-    "seen": 1798569484.9189043,
-    "ast_hash": "a8cf3f6d222da2bb06c090157309d43b",
+    "mtime": 1798626740.7077498,
+    "seen": 1798627043.7534986,
+    "ast_hash": "bccbb1e662a7d13397f44e1165a33642",
     "semantic_hash": ""
   },
   "src/timetableLogic.ts": {
-    "mtime": 1798445685.5109932,
-    "seen": 1798446244.890684,
-    "ast_hash": "9c38cdaeb3a92f936f0a5f415269df93",
+    "mtime": 1798626717.67866,
+    "seen": 1798627043.7535014,
+    "ast_hash": "bdef80f86650cc11d7572582b4b3b14e",
     "semantic_hash": ""
   },
   "src/types.ts": {
-    "mtime": 1798567143.0065062,
-    "seen": 1798567401.5889964,
-    "ast_hash": "2d781ceef3b480cf5512eb576789b8a5",
+    "mtime": 1798626717.531134,
+    "seen": 1798627043.753503,
+    "ast_hash": "32b73d14e3f608a8a6ffab1da86e4422",
     "semantic_hash": ""
   },
   "tests/timetableLogic.test.ts": {
-    "mtime": 1798446144.958099,
-    "seen": 1798446244.8906963,
-    "ast_hash": "2da538d407310e549411e3052d3c3092",
+    "mtime": 1798626969.3090765,
+    "seen": 1798627043.75352,
+    "ast_hash": "c11ff3bff705855f68bd216e8cdb2364",
     "semantic_hash": ""
   },
   "tsconfig.json": {
@@ -78,9 +78,9 @@
     "semantic_hash": ""
   },
   "tsconfig.test.json": {
-    "mtime": 1798571968.313002,
-    "seen": 1798572083.6485791,
-    "ast_hash": "00eff980c2317a17e22b7a3abe09b1f6",
+    "mtime": 1798626937.200025,
+    "seen": 1798627043.7535226,
+    "ast_hash": "15fb290e7774d054331e38cefd9e2128",
     "semantic_hash": ""
   },
   "README.md": {
@@ -108,21 +108,21 @@
     "semantic_hash": ""
   },
   ".github/workflows/build-ios-unsigned.yml": {
-    "mtime": 1798399871.1176445,
-    "seen": 1798399903.0761747,
-    "ast_hash": "c2ab6353518fa9895f63df91c2eee4e9",
+    "mtime": 1798626759.9016075,
+    "seen": 1798627043.753411,
+    "ast_hash": "6c683884a74f668f8ca66a9f36da7752",
     "semantic_hash": ""
   },
   "plugins/withIosFreeSideload.js": {
-    "mtime": 1798445597.5472324,
-    "seen": 1798446244.8906345,
-    "ast_hash": "c1c1a3615cf9bfc2b05804f1f2762990",
+    "mtime": 1798626759.1575155,
+    "seen": 1798627043.7534306,
+    "ast_hash": "9159b8bc10992061d1f8eebc800e41df",
     "semantic_hash": ""
   },
   "IOS_SIDELOAD_GUIDE.md": {
-    "mtime": 1798399871.2558906,
-    "seen": 1798399903.0762107,
-    "ast_hash": "b291ad61668a279c4afe3b6a1dd745a8",
+    "mtime": 1798626760.0540695,
+    "seen": 1798627043.753524,
+    "ast_hash": "512daef66ffee8f189b4b9bf8eb3b630",
     "semantic_hash": ""
   },
   "src/components/ChangeHistoryModal.tsx": {
@@ -228,21 +228,21 @@
     "semantic_hash": ""
   },
   "src/googleAuth.native.ts": {
-    "mtime": 1798470767.0798583,
-    "seen": 1798471021.1672425,
-    "ast_hash": "c9ee0b4bc1856cdc76fdf55f9f263d59",
+    "mtime": 1798626759.5811188,
+    "seen": 1798627043.753463,
+    "ast_hash": "ce9744f03ba33f3e7bdc8a16e234b0cc",
     "semantic_hash": ""
   },
   "src/googleAuth.ts": {
-    "mtime": 1798448045.9406834,
-    "seen": 1798448099.3165462,
-    "ast_hash": "a11f491cdd63bb7be54d884636c06207",
+    "mtime": 1798626759.4456503,
+    "seen": 1798627043.7534642,
+    "ast_hash": "eaa0abe04b201f12c105233ce8c2fa80",
     "semantic_hash": ""
   },
   "src/googleAuth.web.ts": {
-    "mtime": 1798448046.2172506,
-    "seen": 1798448099.3165476,
-    "ast_hash": "5c475c5e815f2acc3872ff1be9e7ebd7",
+    "mtime": 1798626759.7277315,
+    "seen": 1798627043.7534657,
+    "ast_hash": "71328530a2c7f1e22ba139c1553d7fdf",
     "semantic_hash": ""
   },
   "src/googleAuthErrors.ts": {
@@ -354,27 +354,27 @@
     "semantic_hash": ""
   },
   "src/components/GradesTabView.tsx": {
-    "mtime": 1798571973.7767184,
-    "seen": 1798572083.6484988,
-    "ast_hash": "213b34ff88b6549f09b3f7d5dbf39c4d",
+    "mtime": 1798626911.169819,
+    "seen": 1798627043.7534418,
+    "ast_hash": "dc8e08f44f1c4c6688e5bd01ddce8546",
     "semantic_hash": ""
   },
   "src/grades/gradeExporter.ts": {
-    "mtime": 1798571968.051448,
-    "seen": 1798572083.648528,
-    "ast_hash": "abe11e843b3a83b175253efbccb59c27",
+    "mtime": 1798626807.6593983,
+    "seen": 1798627043.7534742,
+    "ast_hash": "9ecbfaf154e317dd5d85d031334b8a39",
     "semantic_hash": ""
   },
   "src/grades/gradeLogic.ts": {
-    "mtime": 1798571967.781883,
-    "seen": 1798572083.6485298,
-    "ast_hash": "9695f025c165b937e985b70bd0f5adaf",
+    "mtime": 1798626996.9335454,
+    "seen": 1798627043.7534757,
+    "ast_hash": "83b7e85096a42f0e1e48e9b66ddfc95a",
     "semantic_hash": ""
   },
   "src/grades/types.ts": {
-    "mtime": 1798569313.3191798,
-    "seen": 1798569484.9188833,
-    "ast_hash": "00c656fee6e427f3e507ddd0f560e833",
+    "mtime": 1798626717.9647243,
+    "seen": 1798627043.7534783,
+    "ast_hash": "66f9be8f6563774e2b31011cb2d337b4",
     "semantic_hash": ""
   },
   "src/registration/xlsxBuilder.ts": {
@@ -384,21 +384,21 @@
     "semantic_hash": ""
   },
   "tests/gradeExporter.test.ts": {
-    "mtime": 1798571994.4198596,
-    "seen": 1798572083.6485686,
-    "ast_hash": "ce9c48544a7bd063e34afdb4ccf1c542",
+    "mtime": 1798626937.680263,
+    "seen": 1798627043.7535129,
+    "ast_hash": "667ef9c71e0bce5a43faab9cc245edce",
     "semantic_hash": ""
   },
   "tests/gradeLogic.test.ts": {
-    "mtime": 1798572033.816311,
-    "seen": 1798572083.64857,
-    "ast_hash": "238f3134c5aa2807817471d43b408fc7",
+    "mtime": 1798626937.5189862,
+    "seen": 1798627043.7535143,
+    "ast_hash": "b476997d1758d29a376c22fef277c35b",
     "semantic_hash": ""
   },
   "src/grades/earlyGradeResolver.ts": {
-    "mtime": 1798571967.9083812,
-    "seen": 1798572083.6485245,
-    "ast_hash": "5c9be194eb89d2d8db66d3b922e8597b",
+    "mtime": 1798626718.1153393,
+    "seen": 1798627043.7534711,
+    "ast_hash": "a5e1dd8bbabde98cb9e912602452685d",
     "semantic_hash": ""
   },
   "src/grades/pdfTranscriptParser.ts": {
@@ -419,10 +419,52 @@
     "ast_hash": "0a8948c3d4e0a2f6fa5dfe9c136761cb",
     "semantic_hash": ""
   },
+  "src/components/ExamScheduleView.tsx": {
+    "mtime": 1798626807.780601,
+    "seen": 1798627043.7534401,
+    "ast_hash": "2b0e4ffa0be0cbb38660fa656640f9b0",
+    "semantic_hash": ""
+  },
+  "src/exams/examApi.ts": {
+    "mtime": 1798626703.880728,
+    "seen": 1798627043.753459,
+    "ast_hash": "6ab3c8fc937e2502866aee078ba2fcca",
+    "semantic_hash": ""
+  },
+  "src/exams/examLogic.ts": {
+    "mtime": 1798626703.7423582,
+    "seen": 1798627043.7534604,
+    "ast_hash": "9981dd7ee08a7093211b7798d1c48a7c",
+    "semantic_hash": ""
+  },
+  "src/exams/types.ts": {
+    "mtime": 1798626703.583437,
+    "seen": 1798627043.7534618,
+    "ast_hash": "852cc86fc5eeaf3a51d654fb30807ec2",
+    "semantic_hash": ""
+  },
+  "src/googleClientId.ts": {
+    "mtime": 1798626718.244639,
+    "seen": 1798627043.7534688,
+    "ast_hash": "e78212fb817e3bbfe0e3fde43eb549e4",
+    "semantic_hash": ""
+  },
+  "src/grades/courseCatalog.ts": {
+    "mtime": 1798626740.5553498,
+    "seen": 1798627043.75347,
+    "ast_hash": "3f95e6d0ca872c0c98109e73f881e28a",
+    "semantic_hash": ""
+  },
+  "tests/examLogic.test.ts": {
+    "mtime": 1798626937.3654122,
+    "seen": 1798627043.7535117,
+    "ast_hash": "122d37e013396021279d2848059b7098",
+    "semantic_hash": ""
+  },
   "package-lock.json": {
-    "mtime": 1798446374.6144252,
-    "seen": 1798446383.2302945,
-    "ast_hash": "b1a2077473e4e3d04ed175942717f1b0",
+    "mtime": 1798626759.020185,
+    "seen": 1798627043.7535295,
+    "ast_hash": "688050bfedc5146b9ce798df1ff3ab53",
     "semantic_hash": ""
   }
 }

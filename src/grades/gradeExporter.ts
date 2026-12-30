@@ -1,5 +1,5 @@
 import { SheetBuilder, packXlsxSheets } from '../registration/xlsxBuilder.ts';
-import { isExcludedTranscriptCourse } from './excludedCourses.ts';
+import { sanitizeActiveSimulationInputs } from './gradeLogic.ts';
 import type {
   GpaSimulationResult,
   GpaSimulationState,
@@ -16,6 +16,8 @@ function statusStylePair(status: TranscriptCourseStatus): { text: number; num: n
       return { text: 10, num: 11 };
     case 'failed':
       return { text: 21, num: 22 };
+    case 'studying':
+      return { text: 12, num: 13 };
     case 'withdrawn':
       return { text: 18, num: 19 };
     case 'waiting':
@@ -108,8 +110,14 @@ export function buildStyledGradesXlsxBytes(input: GradesExportInput): Uint8Array
       { value: 'Môn Đạt', style: 5 },
       { value: transcript.passedCount, style: 7 },
       { value: '', style: 7 },
-      { value: 'Đợi điểm', style: 5 },
-      { value: transcript.waitingCount, style: 7 },
+      { value: 'Đang học / Đợi điểm', style: 5 },
+      {
+        value:
+          transcript.studyingCount > 0
+            ? `${transcript.studyingCount} học / ${transcript.waitingCount} đợi`
+            : transcript.waitingCount,
+        style: 7,
+      },
       { value: 'Học lại', style: 5 },
       { value: transcript.failedCount, style: 7 },
       { value: '', style: 7 },
@@ -257,26 +265,23 @@ export function buildStyledGradesXlsxBytes(input: GradesExportInput): Uint8Array
     { name: 'Danh sach mon & GPA', xml: s2.toXml() },
   ];
 
-  const visibleOverrides = simulation
-    ? Object.values(simulation.state.overrides ?? {}).filter(
-        (ov) => !isExcludedTranscriptCourse({ code: ov.courseCode, credits: ov.credits }),
-      )
-    : [];
-  const visibleCustomCourses = simulation
-    ? (simulation.state.customCourses ?? []).filter((c) => c.credits > 0)
-    : [];
+  const sanitizedSim = simulation
+    ? sanitizeActiveSimulationInputs(transcript, simulation.state)
+    : { overrides: [], customCourses: [], activeSimCount: 0 };
+  const visibleOverrides = sanitizedSim.overrides;
+  const visibleCustomCourses = sanitizedSim.customCourses;
 
   // ===== Optional Sheet 3: GPA Simulation (only when activeSimCount > 0 and visible rows remain) =====
   if (
     simulation &&
     simulation.result.activeSimCount > 0 &&
-    visibleOverrides.length + visibleCustomCourses.length > 0
+    sanitizedSim.activeSimCount > 0
   ) {
     const res = simulation.result;
     const s3 = new SheetBuilder([20, 14, 34, 8, 12, 12, 12]);
     s3.addMergedRow('GIẢ LẬP TÍNH THỬ GPA TÍCH LŨY (WHAT-IF)', 7, 1, 26);
     s3.addMergedRow(
-      `MSSV: ${studentId}   |   Số môn giả lập: ${res.activeSimCount}   |   Xuất lúc: ${exportedAtIso.slice(0, 10)}`,
+      `MSSV: ${studentId}   |   Số môn giả lập: ${sanitizedSim.activeSimCount}   |   Xuất lúc: ${exportedAtIso.slice(0, 10)}`,
       7,
       2,
       20,
@@ -369,7 +374,7 @@ export function buildStyledGradesXlsxBytes(input: GradesExportInput): Uint8Array
     for (const custom of visibleCustomCourses) {
       s3.addRow([
         { value: 'Môn dự kiến kỳ tới', style: 8 },
-        { value: 'DỰ KIẾN', style: 8 },
+        { value: custom.courseCode || 'DỰ KIẾN', style: 8 },
         { value: custom.name || 'Môn dự kiến', style: 8 },
         { value: custom.credits, style: 9 },
         { value: custom.letterGrade, style: 8 },

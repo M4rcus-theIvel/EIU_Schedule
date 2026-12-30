@@ -70,7 +70,38 @@ function withIosFreeSideload(config) {
   });
 }
 
+const PLACEHOLDER_IOS_SCHEME = 'com.googleusercontent.apps.placeholder';
+const CLIENT_PREFIX_RE = /^\d+-[a-z0-9_-]+$/i;
+
+function resolveGoogleIosUrlScheme(raw) {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/^["']+|["']+$/g, '')
+    .trim();
+  if (!cleaned || cleaned.toLowerCase().includes('placeholder')) {
+    return { clientId: '', iosUrlScheme: PLACEHOLDER_IOS_SCHEME };
+  }
+  let prefix = '';
+  const stdMatch = /^(\d+-[a-z0-9_-]+)\.apps\.googleusercontent\.com$/i.exec(cleaned);
+  if (stdMatch) {
+    prefix = stdMatch[1];
+  } else {
+    const revMatch = /^com\.googleusercontent\.apps\.(\d+-[a-z0-9_-]+)$/i.exec(cleaned);
+    if (revMatch) {
+      prefix = revMatch[1];
+    }
+  }
+  if (!prefix || !CLIENT_PREFIX_RE.test(prefix)) {
+    return { clientId: '', iosUrlScheme: PLACEHOLDER_IOS_SCHEME };
+  }
+  return {
+    clientId: `${prefix}.apps.googleusercontent.com`,
+    iosUrlScheme: `com.googleusercontent.apps.${prefix}`,
+  };
+}
+
 withIosFreeSideload.stripUnsupportedFreeEntitlements = stripUnsupportedFreeEntitlements;
 withIosFreeSideload.injectUnsignedPodfilePostInstall = injectUnsignedPodfilePostInstall;
+withIosFreeSideload.resolveGoogleIosUrlScheme = resolveGoogleIosUrlScheme;
 
 module.exports = withIosFreeSideload;

@@ -1,15 +1,43 @@
 import { GoogleSignin, isSuccessResponse, statusCodes } from '@react-native-google-signin/google-signin';
+import * as Application from 'expo-application';
 import { Platform } from 'react-native';
 import {
   GoogleAudienceRejectedError,
   GoogleCancelledError,
   GoogleNotConfiguredError,
 } from './googleAuthErrors';
+import { normalizeGoogleClientId, normalizeGoogleIosClientId } from './googleClientId.ts';
 
-const GOOGLE_WEB_CLIENT_ID = (process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || '').trim();
-const GOOGLE_IOS_CLIENT_ID = (process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || '').trim();
+export interface GoogleAuthDiagnostics {
+  platform: 'web' | 'ios' | 'android' | 'other';
+  isConfigured: boolean;
+  runtimeBundleId: string;
+  expectedBundleId: string;
+  hasSideloadBundleSuffix: boolean;
+}
+
+const EXPECTED_BUNDLE_ID = 'vn.edu.eiu.tkb';
+const GOOGLE_WEB_CLIENT_ID = normalizeGoogleClientId(process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID);
+const GOOGLE_IOS_CLIENT_ID = normalizeGoogleIosClientId(
+  process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID,
+).clientId;
 
 let googleConfigured = false;
+
+export function getGoogleAuthDiagnostics(): GoogleAuthDiagnostics {
+  const runtimeBundleId = String(Application.applicationId ?? '').trim();
+  const hasSideloadBundleSuffix =
+    Platform.OS === 'ios' &&
+    Boolean(runtimeBundleId) &&
+    runtimeBundleId !== EXPECTED_BUNDLE_ID;
+  return {
+    platform: Platform.OS === 'ios' ? 'ios' : Platform.OS === 'android' ? 'android' : 'other',
+    isConfigured: isGoogleSignInConfigured(),
+    runtimeBundleId,
+    expectedBundleId: EXPECTED_BUNDLE_ID,
+    hasSideloadBundleSuffix,
+  };
+}
 
 export function getEffectiveGoogleWebClientId(): string {
   return GOOGLE_WEB_CLIENT_ID;
@@ -80,6 +108,15 @@ export async function signInInteractiveForAccessToken(): Promise<string> {
     if (maybeCode === '10' || maybeMessage.includes('DEVELOPER_ERROR')) {
       throw new Error(
         'Lỗi cấu hình Google OAuth (DEVELOPER_ERROR): kiểm tra SHA-1 keystore EAS & Android Client ID cho package vn.edu.eiu.tkb trong Google Cloud Console.',
+      );
+    }
+    if (
+      Platform.OS === 'ios' &&
+      /url\s*scheme|bundle|redirect|invalid_request|missing required/i.test(maybeMessage)
+    ) {
+      const bundleId = String(Application.applicationId ?? '').trim() || EXPECTED_BUNDLE_ID;
+      throw new Error(
+        `Lỗi cấu hình Google OAuth trên iOS (${maybeMessage}). Hãy đảm bảo iOS Client ID khớp đúng Bundle ID thực tế: ${bundleId} và đã build lại IPA với EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID.`,
       );
     }
     throw err instanceof Error ? err : new Error('Đăng nhập Google thất bại.');

@@ -3,11 +3,13 @@ import {
   ensureGoogleSigninConfigured,
   getCustomGoogleWebClientId,
   getEffectiveGoogleWebClientId,
+  getGoogleAuthDiagnostics,
   isGoogleSignInConfigured,
   saveCustomGoogleWebClientId,
   signInInteractiveForAccessToken,
   signInSilentlyForAccessToken,
   signOutGoogleSafely,
+  type GoogleAuthDiagnostics,
 } from './googleAuth';
 import {
   GoogleAudienceRejectedError,
@@ -32,6 +34,7 @@ import {
   generateUaHeader,
   normalizeTimetableResponse,
   parseAuthSessionFromLoginPayload,
+  parseEiuDateToYmd,
   resolveEffectiveIdpc,
   selectActiveSemester,
 } from './timetableLogic.ts';
@@ -59,10 +62,12 @@ export {
   ensureGoogleSigninConfigured,
   getCustomGoogleWebClientId,
   getEffectiveGoogleWebClientId,
+  getGoogleAuthDiagnostics,
   isGoogleSignInConfigured,
   saveCustomGoogleWebClientId,
   signOutGoogleSafely,
 };
+export type { GoogleAuthDiagnostics };
 
 export class AuthExpiredError extends Error {
   constructor(message = 'Phiên đăng nhập EIU đã hết hạn. Vui lòng đăng nhập lại.') {
@@ -435,6 +440,8 @@ export interface FetchedTimetableResult {
   studentId: string;
   semesterCode: number;
   semesterName: string;
+  semesterStartYmd?: string;
+  semesterEndYmd?: string;
   sessions: ClassSession[];
 }
 
@@ -479,11 +486,16 @@ export async function fetchCurrentTimetable(): Promise<FetchedTimetableResult> {
     tkbRes,
     'Không lấy được dữ liệu thời khóa biểu từ cổng EIU.',
   );
+  const activeMeta = semData.ds_hoc_ky?.find((s) => s.hoc_ky === active.hoc_ky);
+  const semesterStartYmd = parseEiuDateToYmd(activeMeta?.ngay_bat_dau_hk);
+  const semesterEndYmd = parseEiuDateToYmd(activeMeta?.ngay_ket_thuc_hk);
   const sessions = normalizeTimetableResponse(tkbData);
   return {
     studentId: session.studentId,
     semesterCode: active.hoc_ky,
     semesterName: active.ten_hoc_ky,
+    ...(semesterStartYmd ? { semesterStartYmd } : {}),
+    ...(semesterEndYmd ? { semesterEndYmd } : {}),
     sessions,
   };
 }

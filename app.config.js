@@ -1,8 +1,6 @@
-const rawIosClientId = (process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || '').trim();
-const iosClientPrefix = rawIosClientId.replace(/\.apps\.googleusercontent\.com$/i, '');
-const iosUrlScheme = iosClientPrefix
-  ? `com.googleusercontent.apps.${iosClientPrefix}`
-  : 'com.googleusercontent.apps.placeholder';
+const { resolveGoogleIosUrlScheme } = require('./plugins/withIosFreeSideload');
+
+const { iosUrlScheme } = resolveGoogleIosUrlScheme(process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID);
 
 module.exports = {
   expo: {

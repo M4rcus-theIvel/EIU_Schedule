@@ -68,9 +68,12 @@ Apple ID miễn phí giới hạn **3 app hoạt động cùng lúc** và **10 A
 
 ### 2. Đăng nhập AAO vs Google Sign-In trên bản Sideload
 - **Tài khoản / MSSV & Mật khẩu AAO**: Hoạt động **100% ngay ở lần build đầu tiên**, không phụ thuộc Bundle ID.
-- **Google Sign-In trên bản Apple ID miễn phí**: Sideloadly và SideStore tự đổi hậu tố Bundle ID thành dạng `vn.edu.eiu.tkb.<team>`. Nếu muốn bật nút Google Sign-In trên iPhone sideload, cần làm đủ **3 bước**:
-  1. Tạo/cập nhật iOS OAuth Client ID trên Google Cloud Console với đúng **Bundle ID sau khi sideload** (`vn.edu.eiu.tkb.<team>`).
-  2. Khai báo biến `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` tại GitHub Repo → **Settings → Secrets and variables → Actions → Variables**.
-  3. **Bấm Run workflow trên GitHub Actions để build lại file `EIU-TKB-unsigned.ipa` mới** (vì `iosUrlScheme` và Client ID được nhúng vào `Info.plist` ngay tại thời điểm build).
+- **Google Sign-In trên bản Apple ID miễn phí**: Sideloadly và SideStore tự đổi hậu tố Bundle ID thành dạng `vn.edu.eiu.tkb.<team>`. File `.env` trên máy cục bộ **không được đẩy lên Git**, nên nếu không truyền biến khi build trên GitHub Actions, nút Google sẽ báo *"chưa được điền biến môi trường Google Client ID"*. Để bật Google Sign-In trên iPhone sideload, làm đủ **3 bước**:
+  1. Mở app trên iPhone → bấm **`Kiểm tra cấu hình Google Sign-In trên iOS`** dưới nút Google để xem và sao chép chính xác **Bundle ID thực tế** (dạng `vn.edu.eiu.tkb.<team>`), sau đó tạo/cập nhật **iOS OAuth Client ID** trên Google Cloud Console khớp đúng Bundle ID đó.
+  2. Truyền `EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID` (và `EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID` nếu cần) khi build bằng **1 trong 3 cách**:
+     - Nhập trực tiếp vào ô `google_ios_client_id` khi bấm **Run workflow** trên tab Actions, **hoặc**
+     - Lưu vào GitHub Repo → **Settings → Secrets and variables → Actions → Variables** (khuyến nghị), **hoặc**
+     - Lưu vào **Actions → Secrets**.
+  3. **Chạy lại workflow `Build Unsigned iOS IPA`** và kiểm tra mục **Google Sign-In Preflight** trong trang Summary báo `configured (valid format)` trước khi cài lại file `.ipa` mới (vì `iosUrlScheme` và Client ID được nhúng vào `Info.plist` ngay tại thời điểm build).
 
 > *Ghi chú kiểm chứng:* Trên Windows không chạy được `pod install` / `xcodebuild` cục bộ, nên bạn cần chạy thực tế 1 lần **Run workflow** trên GitHub Actions (`macos-15`) để xác nhận toàn bộ quá trình biên dịch ra `EIU-TKB-unsigned.ipa`.

@@ -1,5 +1,6 @@
+import type { CachedExamSchedule } from '../exams/types.ts';
 import type { EiuGradesData } from '../registration/types.ts';
-import type { GradeChangeType, TimetableFieldDiff } from '../types.ts';
+import type { ClassSession, GradeChangeType, TimetableFieldDiff } from '../types.ts';
 
 export type CourseGradeSource = 'official' | 'printed_pdf' | 'none';
 
@@ -43,9 +44,22 @@ export interface NormalizedGradeComponent {
 export type TranscriptCourseStatus =
   | 'passed'
   | 'failed'
+  | 'studying'
   | 'waiting'
   | 'exempt_pass'
   | 'withdrawn';
+
+export interface TranscriptRealtimeContext {
+  nowMs?: number;
+  activeSemesterCode?: number | null;
+  activeSemesterName?: string | null;
+  activeSemesterStartYmd?: string | null;
+  activeSemesterEndYmd?: string | null;
+  timetableSemesterCode?: number | null;
+  timetableSessions?: ClassSession[] | null;
+  examSchedule?: CachedExamSchedule | null;
+  catalogCreditsByCode?: ReadonlyMap<string, { name: string; credits: number }> | null;
+}
 
 export interface NormalizedTranscriptCourse {
   courseKey: string;
@@ -68,6 +82,8 @@ export interface NormalizedTranscriptCourse {
   hasAnyScore: boolean;
   gradeSource: CourseGradeSource;
   notes: string;
+  isSynthesizedFromTimetable?: boolean;
+  examBadgeText?: string;
 }
 
 export interface NormalizedTranscriptSemester {
@@ -92,6 +108,7 @@ export interface NormalizedTranscript {
   gpaSource: 'aao_official' | 'computed_fallback' | 'none';
   scale10Factor: 10 | 100;
   passedCount: number;
+  studyingCount: number;
   waitingCount: number;
   failedCount: number;
   totalCourseCount: number;
@@ -137,6 +154,7 @@ export interface GpaSimCourseOverride {
 
 export interface GpaSimCustomCourse {
   id: string;
+  courseCode?: string;
   name: string;
   credits: number;
   letterGrade: EiuLetterGrade;

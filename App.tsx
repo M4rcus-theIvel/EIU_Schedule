@@ -25,6 +25,7 @@ import {
 import { AnimatedSegmentedBar } from './src/components/AnimatedSegmentedBar.tsx';
 import { ChangeHistoryModal, type ChangeHistoryFilter } from './src/components/ChangeHistoryModal.tsx';
 import { ClassCard } from './src/components/ClassCard.tsx';
+import { ExamScheduleView } from './src/components/ExamScheduleView.tsx';
 import { GradesTabView, type GradeFocusTarget } from './src/components/GradesTabView.tsx';
 import {
   BellIcon,
@@ -43,17 +44,33 @@ import {
 import { AmbientBackdrop, GlassSurface } from './src/components/LiquidGlass.tsx';
 import { RegistrationHubView } from './src/components/registration/RegistrationHubView.tsx';
 import { WeekAgendaView } from './src/components/WeekAgendaView.tsx';
+import type { CachedExamSchedule } from './src/exams/types.ts';
+import { buildCourseCatalog } from './src/grades/courseCatalog.ts';
 import { collectExcludedTranscriptKeys, isExcludedActivityCourseCode } from './src/grades/excludedCourses.ts';
-import type { CachedGrades } from './src/grades/types.ts';
+import { normalizeTranscript } from './src/grades/gradeLogic.ts';
+import type { CachedGrades, TranscriptRealtimeContext } from './src/grades/types.ts';
+import { fetchStudentCtdt } from './src/registration/aaoRegistrationApi.ts';
 import { normalizeCourseCode } from './src/registration/builtInAuditPresets.ts';
+import {
+  loadCustomAuditTemplates,
+  loadVolatileRegistrationCache,
+  saveVolatileRegistrationCache,
+} from './src/registration/storage.ts';
+import type {
+  EiuCtdtData,
+  OpenOfferingsSnapshot,
+  SavedCustomAuditTemplate,
+} from './src/registration/types.ts';
 import {
   EIU_FORGET_PASS_URL,
   GoogleAudienceRejectedError,
   GoogleCancelledError,
   GoogleNotConfiguredError,
   ensureGoogleSigninConfigured,
+  getAuthEpoch,
   getCustomGoogleWebClientId,
   getEffectiveGoogleWebClientId,
+  getGoogleAuthDiagnostics,
   isGoogleSignInConfigured,
   loginWithGoogleInteractive,
   loginWithPassword,
@@ -68,6 +85,7 @@ import {
   registerBackgroundSyncTask,
   rescheduleMorningNotifications,
   sendTestNotification,
+  syncStudentExamSchedule,
   syncStudentGrades,
   syncTimetable,
   type GradesSyncOutcome,
@@ -77,6 +95,7 @@ import {
   DEFAULT_MORNING_TIME,
   clearChangeHistory,
   loadAuthSession,
+  loadCachedExamSchedule,
   loadCachedGrades,
   loadCachedTimetable,
   loadChangeHistory,
@@ -111,7 +130,7 @@ import type {
 } from './src/types.ts';
 import { openExternalUrl } from './src/utils/links.ts';
 
-type ViewMode = 'day' | 'week';
+type ViewMode = 'day' | 'week' | 'exam';
 type AppMainTab = 'timetable' | 'grades' | 'registration';
 
 const ANDROID_TOP_INSET =
@@ -169,11 +188,17 @@ export default function App() {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [cache, setCache] = useState<CachedTimetable | null>(null);
   const [gradesCache, setGradesCache] = useState<CachedGrades | null>(null);
+  const [examCache, setExamCache] = useState<CachedExamSchedule | null>(null);
+  const [catalogCtdt, setCatalogCtdt] = useState<EiuCtdtData | null>(null);
+  const [catalogOfferings, setCatalogOfferings] = useState<OpenOfferingsSnapshot | null>(null);
+  const [catalogCustomTemplates, setCatalogCustomTemplates] = useState<SavedCustomAuditTemplate[]>([]);
   const [gradeNotifMode, setGradeNotifMode] = useState<GradeNotificationMode>('all');
   const [morningTime, setMorningTime] = useState<MorningTimeConfig>(DEFAULT_MORNING_TIME);
   const [changeHistory, setChangeHistory] = useState<StoredTimetableChange[]>([]);
   const [focusGradeTarget, setFocusGradeTarget] = useState<GradeFocusTarget | null>(null);
   const [historyInitialFilter, setHistoryInitialFilter] = useState<ChangeHistoryFilter>('all');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const catalogFetchInFlightRef = useRef<string | null>(null);
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -186,7 +211,7 @@ export default function App() {
   const [syncError, setSyncError] = useState('');
   const [authExpiredBanner, setAuthExpiredBanner] = useState(false);
 
-  const todayYmd = formatDateInHoChiMinh(new Date());
+  const todayYmd = formatDateInHoChiMinh(new Date(nowMs));
   const [selectedDate, setSelectedDate] = useState(todayYmd);
   const [viewMode, setViewMode] = useState<ViewMode>('day');
   const [activeTab, setActiveTab] = useState<AppMainTab>('timetable');
@@ -252,19 +277,77 @@ export default function App() {
   }, []);
 
   const refreshLocalState = useCallback(async (studentId: string) => {
-    const [storedCache, storedGrades, storedHistory] = await Promise.all([
-      loadCachedTimetable(),
-      loadCachedGrades(),
-      loadChangeHistory(studentId),
-    ]);
+    const [storedCache, storedGrades, storedExams, storedHistory, storedRegCache, storedTemplates] =
+      await Promise.all([
+        loadCachedTimetable(),
+        loadCachedGrades(),
+        loadCachedExamSchedule(),
+        loadChangeHistory(studentId),
+        loadVolatileRegistrationCache(studentId),
+        loadCustomAuditTemplates(),
+      ]);
     if (storedCache && storedCache.studentId === studentId) {
       setCache(storedCache);
     }
     if (storedGrades && storedGrades.studentId === studentId) {
       setGradesCache(storedGrades);
     }
+    if (storedExams && storedExams.studentId === studentId) {
+      setExamCache(storedExams);
+    }
+    if (storedRegCache && storedRegCache.studentId === studentId) {
+      if (storedRegCache.ctdt) setCatalogCtdt(storedRegCache.ctdt);
+      if (storedRegCache.offerings) setCatalogOfferings(storedRegCache.offerings);
+    }
+    setCatalogCustomTemplates(storedTemplates);
     setChangeHistory(storedHistory);
   }, []);
+
+  const ensureCatalogLoaded = useCallback(async () => {
+    const active = sessionRef.current;
+    if (!active) return;
+    const studentId = active.studentId;
+    if (catalogFetchInFlightRef.current === studentId) return;
+
+    const [storedReg, storedTemplates] = await Promise.all([
+      loadVolatileRegistrationCache(studentId),
+      loadCustomAuditTemplates(),
+    ]);
+    if (sessionRef.current?.studentId !== studentId) return;
+    setCatalogCustomTemplates(storedTemplates);
+    if (storedReg?.offerings) setCatalogOfferings(storedReg.offerings);
+    if (storedReg?.ctdt) {
+      setCatalogCtdt(storedReg.ctdt);
+      return;
+    }
+
+    catalogFetchInFlightRef.current = studentId;
+    const startEpoch = getAuthEpoch();
+    try {
+      const fetchedCtdt = await fetchStudentCtdt();
+      if (startEpoch !== getAuthEpoch() || sessionRef.current?.studentId !== studentId) {
+        return;
+      }
+      setCatalogCtdt(fetchedCtdt);
+      const latest = await loadVolatileRegistrationCache(studentId);
+      await saveVolatileRegistrationCache({
+        studentId,
+        grades: latest?.grades ?? gradesCache?.data ?? null,
+        ctdt: fetchedCtdt,
+        offerings: latest?.offerings ?? null,
+        registeredCodes: latest?.registeredCodes ?? [],
+        updatedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AuthExpiredError') {
+        setAuthExpiredBanner(true);
+      }
+    } finally {
+      if (catalogFetchInFlightRef.current === studentId) {
+        catalogFetchInFlightRef.current = null;
+      }
+    }
+  }, [gradesCache]);
 
   const runSync = useCallback(
     async (_isRefresh = false) => {
@@ -278,15 +361,22 @@ export default function App() {
         if (outcome.gradesCache) {
           setGradesCache(outcome.gradesCache);
         }
+        if (outcome.examCache) {
+          setExamCache(outcome.examCache);
+        }
         setAuthExpiredBanner(false);
-        const [latestHistory, freshSession, latestGrades] = await Promise.all([
+        const [latestHistory, freshSession, latestGrades, latestExams] = await Promise.all([
           loadChangeHistory(outcome.cache.studentId),
           loadAuthSession(),
           outcome.gradesCache ? Promise.resolve(outcome.gradesCache) : loadCachedGrades(),
+          outcome.examCache ? Promise.resolve(outcome.examCache) : loadCachedExamSchedule(),
         ]);
         setChangeHistory(latestHistory);
         if (latestGrades && latestGrades.studentId === outcome.cache.studentId) {
           setGradesCache(latestGrades);
+        }
+        if (latestExams && latestExams.studentId === outcome.cache.studentId) {
+          setExamCache(latestExams);
         }
         if (freshSession && freshSession.studentId === outcome.cache.studentId) {
           setSession(freshSession);
@@ -305,6 +395,36 @@ export default function App() {
       }
     },
     [],
+  );
+
+  const runExamSync = useCallback(async (semesterCode?: number, semesterName?: string) => {
+    const active = sessionRef.current;
+    if (!active) return;
+    setSyncing(true);
+    try {
+      const outcome = await syncStudentExamSchedule({
+        semesterCode,
+        semesterName,
+        preferredActiveSemesterCode: cache?.semesterCode,
+      });
+      if (outcome.authExpired) {
+        setAuthExpiredBanner(true);
+      } else if (outcome.ok && outcome.cache && outcome.cache.studentId === active.studentId) {
+        setExamCache(outcome.cache);
+      }
+    } finally {
+      setSyncing(false);
+    }
+  }, [cache?.semesterCode]);
+
+  const handleSelectExamSemester = useCallback(
+    (semesterCode: number, semesterName: string) => {
+      if (examCache?.bySemester?.[String(semesterCode)]) {
+        return;
+      }
+      void runExamSync(semesterCode, semesterName);
+    },
+    [examCache?.bySemester, runExamSync],
   );
 
   const runGradesSync = useCallback(async (): Promise<GradesSyncOutcome> => {
@@ -369,15 +489,23 @@ export default function App() {
       setCustomGoogleClientId(getCustomGoogleWebClientId());
     }
     (async () => {
-      const [restored, storedCache, storedGrades, storedMorning, storedTheme, storedGradeNotif] =
-        await Promise.all([
-          restoreOrAutoLoginSession(),
-          loadCachedTimetable(),
-          loadCachedGrades(),
-          loadMorningTime(),
-          loadThemePreference(),
-          loadGradeNotificationMode(),
-        ]);
+      const [
+        restored,
+        storedCache,
+        storedGrades,
+        storedExams,
+        storedMorning,
+        storedTheme,
+        storedGradeNotif,
+      ] = await Promise.all([
+        restoreOrAutoLoginSession(),
+        loadCachedTimetable(),
+        loadCachedGrades(),
+        loadCachedExamSchedule(),
+        loadMorningTime(),
+        loadThemePreference(),
+        loadGradeNotificationMode(),
+      ]);
       if (!mounted) return;
       setThemePreference(storedTheme);
       setMorningTime(storedMorning);
@@ -391,8 +519,20 @@ export default function App() {
         if (storedGrades && storedGrades.studentId === storedSession.studentId) {
           setGradesCache(storedGrades);
         }
-        const storedHistory = await loadChangeHistory(storedSession.studentId);
+        if (storedExams && storedExams.studentId === storedSession.studentId) {
+          setExamCache(storedExams);
+        }
+        const [storedHistory, storedRegCache, storedTemplates] = await Promise.all([
+          loadChangeHistory(storedSession.studentId),
+          loadVolatileRegistrationCache(storedSession.studentId),
+          loadCustomAuditTemplates(),
+        ]);
         if (!mounted) return;
+        if (storedRegCache && storedRegCache.studentId === storedSession.studentId) {
+          if (storedRegCache.ctdt) setCatalogCtdt(storedRegCache.ctdt);
+          if (storedRegCache.offerings) setCatalogOfferings(storedRegCache.offerings);
+        }
+        setCatalogCustomTemplates(storedTemplates);
         setChangeHistory(storedHistory);
         setBooting(false);
         void ensureNotificationSetup(true);
@@ -409,6 +549,28 @@ export default function App() {
       mounted = false;
     };
   }, [runSync]);
+
+  // Foreground-only 30-second realtime clock for `studying -> waiting` exam transitions & midnight todayYmd rollover
+  useEffect(() => {
+    let appActive = AppState.currentState !== 'background' && AppState.currentState !== 'inactive';
+    const id = setInterval(() => {
+      if (!appActive) return;
+      if (Platform.OS === 'web' && typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      setNowMs(Date.now());
+    }, 30_000);
+    const sub = AppState.addEventListener('change', (nextState) => {
+      appActive = nextState === 'active';
+      if (appActive) {
+        setNowMs(Date.now());
+      }
+    });
+    return () => {
+      clearInterval(id);
+      sub.remove();
+    };
+  }, []);
 
   // Reload cached timetable/grades and background-detected changes when returning to foreground
   // and politely trigger sync if last attempt was >= 15 minutes ago
@@ -597,6 +759,7 @@ export default function App() {
   const panResponder = useRef(
     PanResponder.create({
       onMoveShouldSetPanResponderCapture: (_evt, gs) => {
+        if (swipeHandlerRef.current.viewMode === 'exam') return false;
         if (Math.abs(gs.dx) > 16 && Math.abs(gs.dx) > 1.45 * Math.abs(gs.dy)) {
           gestureAxisRef.current = 'x';
           return true;
@@ -613,6 +776,7 @@ export default function App() {
         return false;
       },
       onMoveShouldSetPanResponder: (_evt, gs) => {
+        if (swipeHandlerRef.current.viewMode === 'exam') return false;
         if (Math.abs(gs.dx) > 16 && Math.abs(gs.dx) > 1.45 * Math.abs(gs.dy)) {
           gestureAxisRef.current = 'x';
           return true;
@@ -703,6 +867,9 @@ export default function App() {
       bumpSessionEpoch();
       const newSession = await loginWithPassword(username, password, rememberPassword);
       setGradesCache(null);
+      setExamCache(null);
+      setCatalogCtdt(null);
+      setCatalogOfferings(null);
       setFocusGradeTarget(null);
       setSession(newSession);
       setPassword('');
@@ -733,6 +900,9 @@ export default function App() {
       bumpSessionEpoch();
       const newSession = await loginWithGoogleInteractive();
       setGradesCache(null);
+      setExamCache(null);
+      setCatalogCtdt(null);
+      setCatalogOfferings(null);
       setFocusGradeTarget(null);
       setSession(newSession);
       setAuthExpiredBanner(false);
@@ -806,6 +976,9 @@ export default function App() {
     setSession(null);
     setCache(null);
     setGradesCache(null);
+    setExamCache(null);
+    setCatalogCtdt(null);
+    setCatalogOfferings(null);
     setFocusGradeTarget(null);
     setChangeHistory([]);
     setAuthExpiredBanner(false);
@@ -814,6 +987,51 @@ export default function App() {
   };
 
   const sessions = cache?.sessions ?? [];
+  const googleDiagnostics = useMemo(() => getGoogleAuthDiagnostics(), [googleGuideOpen]);
+  const baseCourseCatalog = useMemo(
+    () =>
+      buildCourseCatalog({
+        ctdt: catalogCtdt,
+        customTemplates: catalogCustomTemplates,
+        offerings: catalogOfferings,
+      }),
+    [catalogCtdt, catalogCustomTemplates, catalogOfferings],
+  );
+  const catalogCreditsByCode = useMemo(() => {
+    const map = new Map<string, { name: string; credits: number }>();
+    for (const item of baseCourseCatalog) {
+      map.set(item.code, { name: item.name, credits: item.credits });
+    }
+    return map;
+  }, [baseCourseCatalog]);
+  const realtimeContext = useMemo<TranscriptRealtimeContext>(
+    () => ({
+      nowMs,
+      activeSemesterCode: cache?.semesterCode ?? examCache?.activeSemesterCode ?? null,
+      activeSemesterName: cache?.semesterName ?? null,
+      activeSemesterStartYmd: cache?.semesterStartYmd ?? null,
+      activeSemesterEndYmd: cache?.semesterEndYmd ?? null,
+      timetableSemesterCode: cache?.semesterCode ?? null,
+      timetableSessions: sessions,
+      examSchedule: examCache,
+      catalogCreditsByCode,
+    }),
+    [nowMs, cache, examCache, sessions, catalogCreditsByCode],
+  );
+  const liveTranscript = useMemo(
+    () => normalizeTranscript(gradesCache?.data ?? null, gradesCache?.earlyGrades ?? null, realtimeContext),
+    [gradesCache, realtimeContext],
+  );
+  const courseCatalog = useMemo(
+    () =>
+      buildCourseCatalog({
+        ctdt: catalogCtdt,
+        customTemplates: catalogCustomTemplates,
+        offerings: catalogOfferings,
+        transcript: liveTranscript,
+      }),
+    [catalogCtdt, catalogCustomTemplates, catalogOfferings, liveTranscript],
+  );
   const dayClasses = useMemo(
     () => getClassesForDate(sessions, selectedDate),
     [sessions, selectedDate],
@@ -1089,6 +1307,25 @@ export default function App() {
                   </Text>
                 </Pressable>
 
+                {Platform.OS === 'ios' ? (
+                  <Pressable
+                    style={styles.linkBtn}
+                    onPress={() => {
+                      const diag = getGoogleAuthDiagnostics();
+                      setGoogleGuideMessage(
+                        diag.isConfigured
+                          ? 'Bản .ipa đã nhúng iOS Client ID. Nếu vẫn không đăng nhập được, đối chiếu Bundle ID thực tế bên dưới với iOS OAuth Client ID trên Google Cloud Console.'
+                          : 'Bản .ipa này CHƯA được nhúng EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID khi build trên GitHub Actions. Xem 3 bước bên dưới để build lại IPA có hỗ trợ Google Sign-In.',
+                      );
+                      setGoogleGuideOpen(true);
+                    }}
+                  >
+                    <Text style={[styles.linkBtnText, { color: theme.textMuted }]}>
+                      Kiểm tra cấu hình Google Sign-In trên iOS (Bundle ID / IPA)
+                    </Text>
+                  </Pressable>
+                ) : null}
+
                 {Platform.OS === 'web' ? (
                   <Pressable
                     style={styles.linkBtn}
@@ -1163,6 +1400,28 @@ export default function App() {
                     3. Điền EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID & EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID khi
                     build (xem README.md)
                   </Text>
+                  {Platform.OS === 'ios' ? (
+                    <>
+                      <Text style={[styles.guideStep, { color: theme.accentText }]} selectable>
+                        Bundle ID thực tế trên iPhone này:{' '}
+                        {googleDiagnostics.runtimeBundleId || googleDiagnostics.expectedBundleId}
+                      </Text>
+                      <Text style={[styles.guideStep, { color: theme.textMuted }]}>
+                        Trạng thái iOS Client ID trong bản .ipa:{' '}
+                        {googleDiagnostics.isConfigured
+                          ? 'Đã nhúng hợp lệ'
+                          : 'Chưa có (đang dùng placeholder)'}
+                      </Text>
+                      {googleDiagnostics.hasSideloadBundleSuffix ? (
+                        <Text style={[styles.guideStep, { color: theme.makeupText }]}>
+                          Phát hiện hậu tố sideload từ Apple ID miễn phí — hãy cập nhật Bundle ID trên Google Cloud Console khớp đúng giá trị ở trên.
+                        </Text>
+                      ) : null}
+                      <Text style={[styles.guideStep, { color: theme.textMuted }]}>
+                        Khi build lại trên GitHub Actions: điền google_ios_client_id trực tiếp lúc bấm Run workflow, hoặc thêm EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID vào Settings → Actions → Variables / Secrets.
+                      </Text>
+                    </>
+                  ) : null}
                   {Platform.OS === 'web' ? (
                     <>
                       <Text style={[styles.guideStep, { color: theme.accentText }]} selectable>
@@ -1459,9 +1718,12 @@ export default function App() {
               studentId={session.studentId}
               studentName={session.studentName}
               gradesCache={gradesCache}
+              realtimeContext={realtimeContext}
+              courseCatalog={courseCatalog}
               syncing={syncing}
               unreadGradeCourseKeys={unreadGradeCourseKeys}
               focusTarget={focusGradeTarget}
+              onEnsureCatalogLoaded={ensureCatalogLoaded}
               onRefresh={() => runSync(true)}
               onMarkCourseRead={handleMarkGradeCourseRead}
               onOpenPrintedPdf={handleOpenPrintedPdf}
@@ -1484,11 +1746,12 @@ export default function App() {
             />
           ) : (
             <>
-              {/* Animated Segmented Liquid Glass Control: Ngày | Tuần */}
+              {/* Animated Segmented Liquid Glass Control: Ngày | Tuần | Lịch thi */}
               <AnimatedSegmentedBar<ViewMode>
                 options={[
                   { id: 'day', label: 'Ngày' },
                   { id: 'week', label: 'Tuần' },
+                  { id: 'exam', label: 'Lịch thi' },
                 ]}
                 value={viewMode}
                 onChange={(mode) => {
@@ -1499,16 +1762,30 @@ export default function App() {
                   pullUpY.setValue(0);
                   setPullUpState(false, false);
                   setViewMode(mode);
+                  if (mode === 'exam' && !examCache?.bySemester?.[String(cache?.semesterCode ?? '')]) {
+                    void runExamSync(cache?.semesterCode, cache?.semesterName);
+                  }
                 }}
                 theme={theme}
                 variant="seg"
                 radius={22}
                 itemHeight={36}
                 pad={4}
-                textSize={13.5}
+                textSize={13}
               />
 
-          {/* Horizontal Swipe Area wrapping Ngày / Tuần views */}
+          {viewMode === 'exam' ? (
+            <ExamScheduleView
+              theme={theme}
+              examCache={examCache}
+              activeSemesterCode={cache?.semesterCode ?? examCache?.activeSemesterCode ?? null}
+              transcript={liveTranscript}
+              nowMs={nowMs}
+              syncing={syncing}
+              onSelectSemester={handleSelectExamSemester}
+              onRefresh={(semCode, semName) => runExamSync(semCode, semName)}
+            />
+          ) : (
           <View
             style={styles.flex}
             onLayout={(e) => {
@@ -1765,6 +2042,7 @@ export default function App() {
               </Animated.View>
             </ScrollView>
           </View>
+          )}
             </>
           )}
 

@@ -8,6 +8,8 @@ import {
   fetchCurrentTimetable,
   signOutGoogleSafely,
 } from './eiuApi.ts';
+import { fetchExamSemesters, fetchSemesterExamRecord } from './exams/examApi.ts';
+import type { CachedExamSchedule } from './exams/types.ts';
 import {
   analyzeHiddenGradeDiscrepancies,
   matchPdfRowsToHiddenCourses,
@@ -38,11 +40,13 @@ import {
   appendChangeHistory,
   appendGradeChangeHistory,
   clearAuthSession,
+  clearCachedExamSchedule,
   clearCachedGrades,
   clearCachedTimetable,
   clearChangeHistory,
   getAuthExpiredNotified,
   loadAuthSession,
+  loadCachedExamSchedule,
   loadCachedGrades,
   loadCachedTimetable,
   loadGradeNotificationMode,
@@ -51,6 +55,7 @@ import {
   saveCachedTimetable,
   saveLastAuthMethod,
   setAuthExpiredNotified,
+  upsertCachedSemesterExamRecord,
   wipeSavedPassword,
 } from './storage.ts';
 import {
@@ -58,6 +63,7 @@ import {
   buildMorningSummaries,
   diffTimetableChanges,
   formatDateInHoChiMinh,
+  selectActiveSemester,
   summarizeChangeAlerts,
 } from './timetableLogic.ts';
 import type {
@@ -90,6 +96,7 @@ if (!IS_WEB) {
 let sessionEpoch = 0;
 let inFlightSync: Promise<SyncOutcome> | null = null;
 let inFlightGradesSync: Promise<GradesSyncOutcome> | null = null;
+const inFlightExamSyncByKey = new Map<string, Promise<ExamSyncOutcome>>();
 let lastPrintedPdfCache: {
   studentId: string;
   epoch: number;
@@ -103,6 +110,7 @@ export function bumpSessionEpoch(): number {
   sessionEpoch += 1;
   inFlightSync = null;
   inFlightGradesSync = null;
+  inFlightExamSyncByKey.clear();
   lastPrintedPdfCache = null;
   bumpAuthEpoch();
   return sessionEpoch;
@@ -136,10 +144,18 @@ export interface GradesSyncOutcome {
   error?: string;
 }
 
+export interface ExamSyncOutcome {
+  ok: boolean;
+  cache: CachedExamSchedule | null;
+  authExpired: boolean;
+  error?: string;
+}
+
 export interface SyncOutcome {
   ok: boolean;
   cache: CachedTimetable | null;
   gradesCache: CachedGrades | null;
+  examCache?: CachedExamSchedule | null;
   changeCount: number;
   newChanges: StoredTimetableChange[];
   newGradeChanges: StoredTimetableChange[];
@@ -673,6 +689,109 @@ export async function openOrFetchPrintedTranscriptPdf(options?: {
   }
 }
 
+export function syncStudentExamSchedule(options?: {
+  semesterCode?: number;
+  semesterName?: string;
+  preferredActiveSemesterCode?: number;
+}): Promise<ExamSyncOutcome> {
+  const flightKey = options?.semesterCode != null ? String(options.semesterCode) : 'active';
+  const existing = inFlightExamSyncByKey.get(flightKey);
+  if (existing) return existing;
+
+  let runPromise: Promise<ExamSyncOutcome> | null = null;
+  runPromise = (async (): Promise<ExamSyncOutcome> => {
+    const startEpoch = sessionEpoch;
+    try {
+      const activeSession = await loadAuthSession();
+      if (!activeSession) {
+        return { ok: false, cache: null, authExpired: true };
+      }
+      const expectedStudentId = activeSession.studentId;
+      const previous = await loadCachedExamSchedule();
+      const validPrev = previous && previous.studentId === expectedStudentId ? previous : null;
+
+      let semesters = validPrev?.semesters ?? [];
+      let targetCode = options?.semesterCode ?? null;
+      let targetName = options?.semesterName ?? '';
+      let activeSemesterCode = validPrev?.activeSemesterCode ?? options?.preferredActiveSemesterCode ?? null;
+
+      if (targetCode === null || semesters.length === 0) {
+        try {
+          const semData = await fetchExamSemesters();
+          if (Array.isArray(semData.ds_hoc_ky) && semData.ds_hoc_ky.length > 0) {
+            semesters = semData.ds_hoc_ky;
+            const todayYmd = formatDateInHoChiMinh(new Date());
+            const picked = selectActiveSemester(semData, todayYmd);
+            if (picked) {
+              activeSemesterCode = picked.hoc_ky;
+            }
+            if (targetCode === null) {
+              const preferred = options?.preferredActiveSemesterCode
+                ? semesters.find((s) => s.hoc_ky === options.preferredActiveSemesterCode)
+                : undefined;
+              if (preferred) {
+                targetCode = preferred.hoc_ky;
+                targetName = preferred.ten_hoc_ky;
+              } else if (picked) {
+                targetCode = picked.hoc_ky;
+                targetName = picked.ten_hoc_ky;
+              }
+            } else if (!targetName) {
+              targetName = semesters.find((s) => s.hoc_ky === targetCode)?.ten_hoc_ky ?? `HK ${targetCode}`;
+            }
+          }
+        } catch (err) {
+          if (err instanceof AuthExpiredError) throw err;
+        }
+      }
+
+      if (targetCode === null) {
+        targetCode = options?.preferredActiveSemesterCode ?? activeSemesterCode;
+        targetName = targetName || (targetCode !== null ? `HK ${targetCode}` : '');
+      }
+
+      if (targetCode === null) {
+        return { ok: true, cache: validPrev, authExpired: false };
+      }
+
+      const fetched = await fetchSemesterExamRecord(targetCode, targetName || `HK ${targetCode}`);
+      const latestSession = await loadAuthSession();
+      if (startEpoch !== sessionEpoch || !latestSession || latestSession.studentId !== expectedStudentId) {
+        return { ok: false, cache: null, authExpired: false };
+      }
+
+      const updated = await upsertCachedSemesterExamRecord({
+        studentId: expectedStudentId,
+        activeSemesterCode: activeSemesterCode ?? options?.preferredActiveSemesterCode ?? targetCode,
+        semesters,
+        record: fetched.record,
+        hasFinalData: fetched.hasFinalData,
+        hasMidtermData: fetched.hasMidtermData,
+        syncedAtIso: new Date().toISOString(),
+      });
+
+      return { ok: true, cache: updated, authExpired: false };
+    } catch (err: unknown) {
+      if (err instanceof AuthExpiredError) {
+        return { ok: false, cache: null, authExpired: true, error: err.message };
+      }
+      return {
+        ok: false,
+        cache: null,
+        authExpired: false,
+        error: err instanceof Error ? err.message : 'Không thể đồng bộ lịch thi.',
+      };
+    } finally {
+      if (inFlightExamSyncByKey.get(flightKey) === runPromise) {
+        inFlightExamSyncByKey.delete(flightKey);
+      }
+    }
+  })();
+
+  inFlightExamSyncByKey.set(flightKey, runPromise);
+  return runPromise;
+}
+
 export function syncTimetable(options: { isBackground: boolean }): Promise<SyncOutcome> {
   if (inFlightSync) {
     return inFlightSync;
@@ -724,6 +843,7 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
       // Guard against transient empty portal responses clobbering a populated cache or emitting mass removals
       if (previousSessions && previousSessions.length > 0 && fetched.sessions.length === 0) {
         let gradesCacheOnEmpty: CachedGrades | null = null;
+        let examCacheOnEmpty: CachedExamSchedule | null = null;
         let newGradeChangesOnEmpty: StoredTimetableChange[] = [];
         try {
           const gOut = await syncStudentGrades({ isBackground: options.isBackground });
@@ -734,10 +854,19 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
         } catch {
           // Isolated grade sync failure must not fail timetable sync
         }
+        try {
+          const eOut = await syncStudentExamSchedule({
+            preferredActiveSemesterCode: fetched.semesterCode,
+          });
+          if (eOut.ok) examCacheOnEmpty = eOut.cache;
+        } catch {
+          // Isolated exam sync failure must not fail timetable sync
+        }
         return {
           ok: true,
           cache: previousCache,
           gradesCache: gradesCacheOnEmpty,
+          examCache: examCacheOnEmpty,
           changeCount: 0,
           newChanges: [],
           newGradeChanges: newGradeChangesOnEmpty,
@@ -753,6 +882,8 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
         studentId: fetched.studentId,
         semesterCode: fetched.semesterCode,
         semesterName: fetched.semesterName,
+        ...(fetched.semesterStartYmd ? { semesterStartYmd: fetched.semesterStartYmd } : {}),
+        ...(fetched.semesterEndYmd ? { semesterEndYmd: fetched.semesterEndYmd } : {}),
         sessions: fetched.sessions,
         lastSyncedAt: detectedAtIso,
         schemaVersion: TIMETABLE_CACHE_SCHEMA_VERSION,
@@ -779,6 +910,7 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
 
       // Isolated grade sync & update alerts (SRM failures never break timetable sync)
       let gradesCache: CachedGrades | null = null;
+      let examCache: CachedExamSchedule | null = null;
       let newGradeChanges: StoredTimetableChange[] = [];
       try {
         const gradesOutcome = await syncStudentGrades({ isBackground: options.isBackground });
@@ -788,6 +920,18 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
         }
       } catch {
         // Isolated grade sync errors must never fail timetable sync
+      }
+
+      // Isolated exam schedule sync (EPM failures never break timetable sync)
+      try {
+        const examOutcome = await syncStudentExamSchedule({
+          preferredActiveSemesterCode: fetched.semesterCode,
+        });
+        if (examOutcome.ok) {
+          examCache = examOutcome.cache;
+        }
+      } catch {
+        // Isolated exam sync errors must never fail timetable sync
       }
 
       // Isolated watchlist seat check (skips network completely when watchlist is empty)
@@ -849,6 +993,7 @@ export function syncTimetable(options: { isBackground: boolean }): Promise<SyncO
         ok: true,
         cache: newCache,
         gradesCache,
+        examCache,
         changeCount: changes.length,
         newChanges: addedChanges,
         newGradeChanges,
@@ -937,6 +1082,7 @@ export async function logoutAndCleanup(): Promise<void> {
     saveLastAuthMethod(null),
     clearCachedTimetable(),
     clearCachedGrades(),
+    clearCachedExamSchedule(),
     clearChangeHistory(),
     clearVolatileRegistrationCache(),
     setAuthExpiredNotified(false),

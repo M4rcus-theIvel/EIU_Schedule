@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { normalizeGoogleClientId, normalizeGoogleIosClientId } from '../src/googleClientId.ts';
 import { joinByteSafeChunks, splitIntoByteSafeChunks } from '../src/secureChunking.ts';
 import {
   AUTH_SESSION_SCHEMA_VERSION,
@@ -690,12 +691,46 @@ test('GitHub Actions unsigned iOS IPA workflow uses LF and SIGPIPE-safe verifica
   assert.equal(yml.includes('\r'), false);
   assert.match(yml, /permissions:\s*\n\s*contents:\s*read/);
   assert.match(yml, /EXPO_IOS_UNSIGNED:\s*'1'/);
+  assert.match(yml, /google_ios_client_id:/);
+  assert.match(yml, /resolveGoogleIosUrlScheme/);
   assert.match(yml, /-workspace "\$WORKSPACE"/);
   assert.match(yml, /-scheme "\$SCHEME"/);
   assert.match(yml, /CODE_SIGNING_ALLOWED=NO/);
   assert.match(yml, /zip -qry "\$GITHUB_WORKSPACE\/EIU-TKB-unsigned\.ipa" Payload/);
   assert.match(yml, /ipa_contents\.txt/);
   assert.equal(yml.includes('grep -q'), false);
+});
+
+test('normalizeGoogleIosClientId matches withIosFreeSideload.resolveGoogleIosUrlScheme and rejects placeholder/malformed values', () => {
+  const require = createRequire(import.meta.url);
+  const withIosFreeSideload = require('../plugins/withIosFreeSideload.js') as {
+    resolveGoogleIosUrlScheme: (raw: string | undefined) => { clientId: string; iosUrlScheme: string };
+  };
+
+  const cases = [
+    '',
+    'placeholder',
+    'com.googleusercontent.apps.placeholder',
+    'not-a-valid-client-id',
+    '"123456789-abcDEF_01.apps.googleusercontent.com"',
+    'com.googleusercontent.apps.123456789-abcDEF_01',
+  ];
+  for (const input of cases) {
+    assert.deepEqual(
+      normalizeGoogleIosClientId(input),
+      withIosFreeSideload.resolveGoogleIosUrlScheme(input),
+      `Parity mismatch for: ${input}`,
+    );
+  }
+  assert.equal(
+    normalizeGoogleIosClientId('com.googleusercontent.apps.123456789-abcDEF_01').clientId,
+    '123456789-abcDEF_01.apps.googleusercontent.com',
+  );
+  assert.equal(
+    normalizeGoogleClientId('"123456789-webclient.apps.googleusercontent.com"'),
+    '123456789-webclient.apps.googleusercontent.com',
+  );
+  assert.equal(normalizeGoogleClientId('placeholder.apps.googleusercontent.com'), '');
 });
 
 test('eiuPeriodToTimeRange and computeWeekGridLayout compute 2D grid, Sunday toggle, evening expansion, and overlap lanes', () => {

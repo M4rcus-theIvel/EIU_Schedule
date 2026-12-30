@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { buildCourseCatalog, searchCourseCatalog } from '../src/grades/courseCatalog.ts';
 import {
   collectExcludedTranscriptKeys,
   isExcludedActivityCourseCode,
@@ -14,9 +15,11 @@ import {
   letterToEiuScale,
   mergeGradeChangeHistory,
   normalizeTranscript,
+  sanitizeActiveSimulationInputs,
   simulateWhatIfGpa,
   summarizeGradeAlerts,
 } from '../src/grades/gradeLogic.ts';
+import { normalizeExamSchedulePayload } from '../src/exams/examLogic.ts';
 import type { EiuGradesData } from '../src/registration/types.ts';
 
 test('grade10ToEiuScale matches official EIU Student Handbook cutoffs including 0-100 normalization', () => {
@@ -510,4 +513,238 @@ test('excluded 0-credit and activity/orientation courses are omitted safely with
   assert.equal(shiftExcluded.courseKeys.has('20261::LAB 101::2'), false);
   assert.equal(shiftExcluded.courseKeys.has('20261::LAB 101::0'), true);
   assert.equal(shiftExcluded.onlyExcludedCodes.has('LAB 101'), false);
+});
+
+test('realtime studying vs waiting classification, timetable synthesis, and zero false grade alerts', () => {
+  const grades: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20254,
+        ten_hoc_ky: 'HK4 2025-2026',
+        ds_diem_mon_hoc: [
+          { ma_mon: 'OLD 101', ten_mon: 'Old Pending', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+        ],
+      },
+      {
+        hoc_ky: 20261,
+        ten_hoc_ky: 'HK1 2026-2027',
+        ds_diem_mon_hoc: [
+          { ma_mon: 'CSE 201', ten_mon: 'DSA', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+          { ma_mon: 'INC 101', ten_mon: 'Incomplete', so_tin_chi: 4, diem_tk: '-', diem_tk_chu: 'I', ket_qua: null },
+          { ma_mon: 'PRJ 301', ten_mon: 'Capstone Project', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+        ],
+      },
+    ],
+  };
+
+  const examRecord = normalizeExamSchedulePayload({
+    semesterCode: 20261,
+    semesterName: 'HK1 2026-2027',
+    finalPayload: {
+      code: 200,
+      data: {
+        ds_lich_thi: [
+          { id_to_thi: '1', ma_mon: 'CSE 201', so_tin_chi: 4, ngay_thi: '05/01/2027', gio_bat_dau: '07:30', so_phut: 90, ma_phong: '218.B08' },
+        ],
+      },
+    },
+    midtermPayload: {
+      code: 200,
+      data: {
+        ds_lich_thi: [
+          { id_to_thi: '2', ma_mon: 'PRJ 301', so_tin_chi: 4, ngay_thi: '10/11/2026', gio_bat_dau: '09:00', so_phut: 60 },
+        ],
+      },
+    },
+  });
+
+  const baseCtx = {
+    activeSemesterCode: 20261,
+    activeSemesterName: 'HK1 2026-2027',
+    activeSemesterEndYmd: '2027-01-20',
+    timetableSemesterCode: 20261,
+    timetableSessions: [
+      {
+        sessionId: 's1',
+        courseGroupKey: 'g1',
+        date: '2026-12-30',
+        dayOfWeek: 4,
+        subjectCode: 'NEW202',
+        subjectName: 'New Timetable Course',
+        group: '01',
+        room: '101.B08',
+        campus: 'EIU',
+        lecturer: 'GV',
+        startPeriod: 1,
+        periodCount: 4,
+        startTime: '07:30',
+        endTime: '09:30',
+        isMakeup: false,
+        isCancelled: false,
+        cancelReason: '',
+        onlineLink: '',
+        credits: 3,
+      },
+      {
+        sessionId: 's2',
+        courseGroupKey: 'g2',
+        date: '2026-12-30',
+        dayOfWeek: 4,
+        subjectCode: 'MET 100',
+        subjectName: 'Excluded',
+        group: '01',
+        room: '101.B08',
+        campus: 'EIU',
+        lecturer: 'GV',
+        startPeriod: 5,
+        periodCount: 2,
+        startTime: '09:30',
+        endTime: '10:30',
+        isMakeup: false,
+        isCancelled: false,
+        cancelReason: '',
+        onlineLink: '',
+        credits: 0,
+      },
+    ],
+    examSchedule: {
+      studentId: '2431200164',
+      activeSemesterCode: 20261,
+      semesters: [],
+      bySemester: { '20261': examRecord },
+      lastSyncedAt: '2026-12-30T10:00:00Z',
+      schemaVersion: 1,
+    },
+  };
+
+  // Before CSE 201 final exam (2027-01-05 08:00): CSE 201, PRJ 301, NEW 202 are 'studying'; OLD 101 & INC 101 stay 'waiting'
+  const beforeExam = normalizeTranscript(grades, null, {
+    ...baseCtx,
+    nowMs: Date.parse('2027-01-05T08:00:00+07:00'),
+  });
+  assert.equal(beforeExam.studyingCount, 3);
+  assert.equal(beforeExam.waitingCount, 2);
+  const sem261Before = beforeExam.semesters.find((s) => s.semesterCode === '20261')!;
+  assert.equal(sem261Before.courses.find((c) => c.code === 'CSE 201')?.status, 'studying');
+  assert.equal(sem261Before.courses.find((c) => c.code === 'PRJ 301')?.status, 'studying');
+  assert.equal(sem261Before.courses.find((c) => c.code === 'INC 101')?.status, 'waiting');
+  assert.equal(sem261Before.courses.find((c) => c.code === 'NEW 202')?.isSynthesizedFromTimetable, true);
+  assert.equal(sem261Before.courses.find((c) => c.code === 'NEW 202')?.credits, 3);
+  assert.equal(sem261Before.courses.some((c) => c.code === 'MET 100'), false);
+
+  // Immediately after CSE 201 final ends (2027-01-05 09:00): CSE 201 flips to 'waiting'; PRJ 301 stays 'studying' until endYmd
+  const afterExam = normalizeTranscript(grades, null, {
+    ...baseCtx,
+    nowMs: Date.parse('2027-01-05T09:00:00+07:00'),
+  });
+  const sem261After = afterExam.semesters.find((s) => s.semesterCode === '20261')!;
+  assert.equal(sem261After.courses.find((c) => c.code === 'CSE 201')?.status, 'waiting');
+  assert.equal(sem261After.courses.find((c) => c.code === 'PRJ 301')?.status, 'studying');
+  assert.equal(afterExam.studyingCount, 2);
+  assert.equal(afterExam.waitingCount, 3);
+
+  // After semesterEndYmd (2027-01-21): all ungraded courses flip to 'waiting'
+  const afterTerm = normalizeTranscript(grades, null, {
+    ...baseCtx,
+    nowMs: Date.parse('2027-01-21T00:01:00+07:00'),
+  });
+  assert.equal(afterTerm.studyingCount, 0);
+  assert.equal(afterTerm.waitingCount, 5);
+
+  // Mismatched timetableSemesterCode must NOT synthesize courses into 20261
+  const mismatch = normalizeTranscript(grades, null, {
+    ...baseCtx,
+    timetableSemesterCode: 20254,
+    nowMs: Date.parse('2027-01-05T08:00:00+07:00'),
+  });
+  assert.equal(
+    mismatch.semesters.find((s) => s.semesterCode === '20261')!.courses.some((c) => c.code === 'NEW 202'),
+    false,
+  );
+
+  // diffGradeChanges emits ZERO alerts when grades haven't changed
+  assert.deepEqual(diffGradeChanges(grades, grades), []);
+});
+
+test('buildCourseCatalog, searchCourseCatalog, and simulation deduplication work cleanly', () => {
+  const grades: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20251,
+        dtb_tich_luy_he_4: '2.00',
+        dtb_tich_luy_he_10: '6.20',
+        so_tin_chi_dat_tich_luy: 4,
+        ds_diem_mon_hoc: [
+          { ma_mon: 'CSE 100', ten_mon: 'Intro CS', so_tin_chi: 4, diem_tk: '6.2', diem_tk_so: '2.0', diem_tk_chu: 'C', ket_qua: 1 },
+          { ma_mon: 'CSE 103', ten_mon: 'Prog I', so_tin_chi: 4, diem_tk: '3.0', diem_tk_so: '0', diem_tk_chu: 'F', ket_qua: 0 },
+        ],
+      },
+      {
+        hoc_ky: 20261,
+        ds_diem_mon_hoc: [
+          { ma_mon: 'CSE 102', ten_mon: 'Prog I Equiv', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+        ],
+      },
+    ],
+  };
+
+  const tr = normalizeTranscript(grades, null, {
+    activeSemesterCode: 20261,
+    activeSemesterEndYmd: '2027-01-30',
+    nowMs: Date.parse('2026-12-30T10:00:00+07:00'),
+  });
+
+  const catalog = buildCourseCatalog({
+    ctdt: {
+      ds_CTDT_hocky: [
+        { hoc_ky: 1, ds_CTDT_mon_hoc: [{ ma_mon: 'ORI 100', ten_mon: 'Orientation', so_tin_chi: 0 }] },
+        { hoc_ky: 2, ds_CTDT_mon_hoc: [{ ma_mon: 'CSW 309', ten_mon: 'Phân tích thiết kế HTTT', so_tin_chi: 4 }] },
+      ],
+      ds_CTDT_hocky_n2: [
+        { hoc_ky: 1, ds_CTDT_mon_hoc: [{ ma_mon: 'FIN 239', ten_mon: 'Tài chính cá nhân', so_tin_chi: 4 }] },
+      ],
+    },
+    transcript: tr,
+  });
+
+  assert.equal(catalog.some((c) => c.code === 'ORI 100'), false);
+  assert.equal(catalog.find((c) => c.code === 'CSE 100')?.studentStatus, 'passed');
+  assert.equal(catalog.find((c) => c.code === 'CSE 103')?.studentStatus, 'studying'); // via equivalent CSE 102
+  assert.equal(catalog.find((c) => c.code === 'FIN 239')?.studentStatus, 'not_taken');
+
+  // Accent-insensitive Vietnamese & compact code search
+  const hit = searchCourseCatalog(catalog, 'phan tich thiet ke');
+  assert.equal(hit[0]?.code, 'CSW 309');
+  const hitCode = searchCourseCatalog(catalog, 'csw309');
+  assert.equal(hitCode[0]?.code, 'CSW 309');
+
+  // Stale retake override on CSE 103 dropped because equivalent CSE 102 is actively studying;
+  // Duplicate coded customCourse matching CSE 100/101 deduplicated and applies best-attempt improvement
+  const simState = {
+    overrides: {
+      '20251::CSE 103': {
+        targetKey: '20251::CSE 103',
+        courseCode: 'CSE 103',
+        courseName: 'Prog I',
+        credits: 4,
+        mode: 'retake' as const,
+        letterGrade: 'B' as const,
+        grade10: 7.7,
+        grade4: 3.0,
+      },
+    },
+    customCourses: [
+      { id: 'c1', courseCode: 'CSE 101', name: 'CSE 101 Equiv', credits: 4, letterGrade: 'A' as const, grade10: 9.5, grade4: 4.0 },
+      { id: 'c2', courseCode: 'CSE 100', name: 'CSE 100 Dup', credits: 4, letterGrade: 'A' as const, grade10: 9.5, grade4: 4.0 },
+    ],
+  };
+  const sanitized = sanitizeActiveSimulationInputs(tr, simState);
+  assert.equal(sanitized.overrides.length, 0);
+  assert.equal(sanitized.customCourses.length, 1);
+  assert.equal(sanitized.activeSimCount, 1);
+
+  const simRes = simulateWhatIfGpa(tr, simState);
+  assert.equal(simRes.activeSimCount, 1);
+  assert.equal(simRes.projectedGpa4, 4.0);
+  assert.equal(simRes.projectedEarnedCredits, 4); // improvement doesn't double-count credits
 });

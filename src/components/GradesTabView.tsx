@@ -9,6 +9,10 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import {
+  searchCourseCatalog,
+  type CatalogCourseOption,
+} from '../grades/courseCatalog.ts';
 import { buildStyledGradesXlsxBytes } from '../grades/gradeExporter.ts';
 import {
   EIU_GRADE_SCALE,
@@ -16,6 +20,7 @@ import {
   letterToEiuScale,
   normalizeTranscript,
   parseGradeNumber,
+  sanitizeActiveSimulationInputs,
   simulateWhatIfGpa,
 } from '../grades/gradeLogic.ts';
 import type {
@@ -25,7 +30,9 @@ import type {
   GpaSimulationState,
   NormalizedTranscriptCourse,
   TranscriptCourseStatus,
+  TranscriptRealtimeContext,
 } from '../grades/types.ts';
+import { getEquivalentCourseCodes } from '../registration/builtInAuditPresets.ts';
 import { exportXlsxBytes } from '../registration/fileExport.ts';
 import {
   loadGpaSimulationState,
@@ -37,7 +44,8 @@ import { CloseIcon, DownloadExcelIcon, GridSearchIcon } from './Icons.tsx';
 import { GlassSurface } from './LiquidGlass.tsx';
 
 type GradesSubMode = 'transcript' | 'simulator';
-type TranscriptFilter = 'all' | 'waiting' | 'passed' | 'failed' | 'updated';
+type TranscriptFilter = 'all' | 'studying' | 'waiting' | 'passed' | 'failed' | 'updated';
+type SimSectionKey = 'studying' | 'waiting' | 'retake' | 'custom';
 
 export interface GradeFocusTarget {
   courseKey?: string;
@@ -50,9 +58,12 @@ interface GradesTabViewProps {
   studentId: string;
   studentName: string;
   gradesCache: CachedGrades | null;
+  realtimeContext: TranscriptRealtimeContext;
+  courseCatalog: CatalogCourseOption[];
   syncing: boolean;
   unreadGradeCourseKeys: ReadonlySet<string>;
   focusTarget: GradeFocusTarget | null;
+  onEnsureCatalogLoaded?: () => void;
   onRefresh: () => Promise<void>;
   onMarkCourseRead: (courseKey: string, subjectCode: string) => Promise<void>;
   onOpenPrintedPdf: () => Promise<{ ok: boolean; message?: string }>;
@@ -117,6 +128,13 @@ function getStatusBadgeStyle(status: TranscriptCourseStatus, theme: AppTheme) {
         text: theme.dangerText,
         bar: theme.danger,
       };
+    case 'studying':
+      return {
+        bg: theme.accentSoftBg,
+        border: theme.accentSoftBorder,
+        text: theme.accentText,
+        bar: theme.accent,
+      };
     case 'withdrawn':
       return {
         bg: theme.wellBg,
@@ -140,9 +158,12 @@ export function GradesTabView({
   studentId,
   studentName,
   gradesCache,
+  realtimeContext,
+  courseCatalog,
   syncing,
   unreadGradeCourseKeys,
   focusTarget,
+  onEnsureCatalogLoaded,
   onRefresh,
   onMarkCourseRead,
   onOpenPrintedPdf,
@@ -159,8 +180,17 @@ export function GradesTabView({
   // What-If GPA simulation state (persisted per studentId)
   const [simState, setSimState] = useState<GpaSimulationState>(EMPTY_SIM);
   const [simLoaded, setSimLoaded] = useState(false);
+  const [expandedSimSections, setExpandedSimSections] = useState<Record<SimSectionKey, boolean>>({
+    studying: false,
+    waiting: false,
+    retake: false,
+    custom: false,
+  });
   const [retakeSearch, setRetakeSearch] = useState('');
   const [pendingScoreDrafts, setPendingScoreDrafts] = useState<Record<string, string>>({});
+  const [catalogSearchQuery, setCatalogSearchQuery] = useState('');
+  const [selectedCatalogCourse, setSelectedCatalogCourse] = useState<CatalogCourseOption | null>(null);
+  const [manualCustomMode, setManualCustomMode] = useState(false);
   const [customDraftName, setCustomDraftName] = useState('');
   const [customDraftCredits, setCustomDraftCredits] = useState(4);
   const [customDraftLetter, setCustomDraftLetter] = useState<EiuLetterGrade>('A-');
@@ -194,8 +224,13 @@ export function GradesTabView({
   );
 
   const transcript = useMemo(
-    () => normalizeTranscript(gradesCache?.data ?? null, gradesCache?.earlyGrades ?? null),
-    [gradesCache],
+    () =>
+      normalizeTranscript(
+        gradesCache?.data ?? null,
+        gradesCache?.earlyGrades ?? null,
+        realtimeContext,
+      ),
+    [gradesCache, realtimeContext],
   );
 
   const latestClassification = useMemo(
@@ -279,6 +314,7 @@ export function GradesTabView({
               sem.semesterName.toLowerCase().includes(q);
             if (!hit) return false;
           }
+          if (filter === 'studying') return c.status === 'studying';
           if (filter === 'waiting') return c.status === 'waiting';
           if (filter === 'passed') return c.status === 'passed' || c.status === 'exempt_pass';
           if (filter === 'failed') return c.status === 'failed';
@@ -290,7 +326,21 @@ export function GradesTabView({
       .filter((sem) => sem.filteredCourses.length > 0);
   }, [filter, searchText, transcript.semesters, unreadGradeCourseKeys]);
 
-  const pendingCoursesForSim = useMemo(
+  const studyingCoursesForSim = useMemo(
+    () =>
+      allCourses.filter(
+        (c) =>
+          c.status === 'studying' &&
+          !c.excludeFromGpa &&
+          c.credits > 0 &&
+          c.letterGrade.toUpperCase() !== 'W' &&
+          c.letterGrade.toUpperCase() !== 'P' &&
+          c.letterGrade.toUpperCase() !== 'NP',
+      ),
+    [allCourses],
+  );
+
+  const waitingCoursesForSim = useMemo(
     () =>
       allCourses.filter(
         (c) =>
@@ -304,7 +354,18 @@ export function GradesTabView({
     [allCourses],
   );
 
-  // Deduplicate graded courses (prioritizing failed / D / C- / C first for retake simulation)
+  const activePendingEquivSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of [...studyingCoursesForSim, ...waitingCoursesForSim]) {
+      for (const eq of getEquivalentCourseCodes(c.code)) set.add(eq);
+      if (c.altCode) {
+        for (const eq of getEquivalentCourseCodes(c.altCode)) set.add(eq);
+      }
+    }
+    return set;
+  }, [studyingCoursesForSim, waitingCoursesForSim]);
+
+  // Deduplicate graded courses (excluding active studying/waiting equivalent courses)
   const retakeCandidates = useMemo(() => {
     const q = retakeSearch.trim().toLowerCase();
     const byCode = new Map<string, NormalizedTranscriptCourse>();
@@ -313,6 +374,9 @@ export function GradesTabView({
       if (c.status !== 'failed' && c.status !== 'passed') continue;
       const upper = c.letterGrade.trim().toUpperCase();
       if (upper === 'P' || upper === 'NP' || upper === 'W' || upper === 'I' || upper === 'IP') {
+        continue;
+      }
+      if (getEquivalentCourseCodes(c.code).some((eq) => activePendingEquivSet.has(eq))) {
         continue;
       }
       const prev = byCode.get(c.code);
@@ -340,7 +404,36 @@ export function GradesTabView({
     });
 
     return list;
-  }, [allCourses, retakeSearch]);
+  }, [allCourses, activePendingEquivSet, retakeSearch]);
+
+  const sanitizedSim = useMemo(
+    () => sanitizeActiveSimulationInputs(transcript, simState),
+    [transcript, simState],
+  );
+
+  const simBadgeCounts = useMemo(() => {
+    const studyingKeys = new Set(studyingCoursesForSim.map((c) => c.courseKey));
+    const waitingKeys = new Set(waitingCoursesForSim.map((c) => c.courseKey));
+    let studying = 0;
+    let waiting = 0;
+    let retake = 0;
+    for (const ov of sanitizedSim.overrides) {
+      if (studyingKeys.has(ov.targetKey)) studying += 1;
+      else if (waitingKeys.has(ov.targetKey)) waiting += 1;
+      else if (ov.mode === 'retake') retake += 1;
+    }
+    return {
+      studying,
+      waiting,
+      retake,
+      custom: sanitizedSim.customCourses.length,
+    };
+  }, [studyingCoursesForSim, waitingCoursesForSim, sanitizedSim]);
+
+  const catalogMatches = useMemo(
+    () => searchCourseCatalog(courseCatalog, catalogSearchQuery, 12),
+    [courseCatalog, catalogSearchQuery],
+  );
 
   const handleExportExcel = async () => {
     if (exporting || transcript.totalCourseCount === 0) return;
@@ -461,31 +554,56 @@ export function GradesTabView({
         ? grade10ToEiuScale(scoreParsed)
         : letterToEiuScale(customDraftLetter);
 
+    const isCatalogPick = !manualCustomMode && selectedCatalogCourse !== null;
     const newItem: GpaSimCustomCourse = {
       id: `sim-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      name: customDraftName.trim() || `Môn dự kiến ${simState.customCourses.length + 1}`,
-      credits: customDraftCredits,
+      ...(isCatalogPick ? { courseCode: selectedCatalogCourse.code } : {}),
+      name: isCatalogPick
+        ? `${selectedCatalogCourse.code} · ${selectedCatalogCourse.name}`
+        : customDraftName.trim() ||
+          catalogSearchQuery.trim() ||
+          `Môn dự kiến ${simState.customCourses.length + 1}`,
+      credits: isCatalogPick ? selectedCatalogCourse.credits : customDraftCredits,
       letterGrade: mapped.letter,
       grade10: mapped.grade10,
       grade4: mapped.grade4,
     };
     persistSim((prev) => ({
       ...prev,
-      customCourses: [...prev.customCourses, newItem],
+      customCourses: [
+        ...prev.customCourses.filter(
+          (x) => !isCatalogPick || x.courseCode !== selectedCatalogCourse.code,
+        ),
+        newItem,
+      ],
     }));
+    setSelectedCatalogCourse(null);
+    setCatalogSearchQuery('');
     setCustomDraftName('');
     setCustomDraftScore10('');
+  };
+
+  const toggleSimSection = (key: SimSectionKey) => {
+    setExpandedSimSections((prev) => {
+      const nextOpen = !prev[key];
+      if (nextOpen && key === 'custom') {
+        onEnsureCatalogLoaded?.();
+      }
+      return { ...prev, [key]: nextOpen };
+    });
   };
 
   const handleResetSimulation = () => {
     persistSim(() => EMPTY_SIM);
     setPendingScoreDrafts({});
+    setSelectedCatalogCourse(null);
     setFeedback({ kind: 'ok', text: 'Đã đặt lại toàn bộ dữ liệu tính thử GPA.' });
   };
 
   const handleJumpToImproveCourse = (course: NormalizedTranscriptCourse) => {
     setSubMode('simulator');
     setRetakeSearch(course.code);
+    setExpandedSimSections((prev) => ({ ...prev, retake: true }));
   };
 
   const ignoredSet = useMemo(
@@ -614,7 +732,7 @@ export function GradesTabView({
             </View>
 
             <Text style={[styles.summarySub, { color: theme.textMuted }]}>
-              {transcript.passedCount} đạt · {transcript.waitingCount} đợi điểm · {transcript.failedCount} học lại · Cập nhật {formatSyncedAt(gradesCache?.lastSyncedAt)}
+              {transcript.passedCount} đạt · {transcript.studyingCount} đang học · {transcript.waitingCount} đợi điểm · {transcript.failedCount} học lại · Cập nhật {formatSyncedAt(gradesCache?.lastSyncedAt)}
             </Text>
 
             <View style={styles.actionBtnRow}>
@@ -692,6 +810,9 @@ export function GradesTabView({
               {(
                 [
                   { id: 'all', label: 'Tất cả' },
+                  ...(transcript.studyingCount > 0
+                    ? [{ id: 'studying' as const, label: `Đang học (${transcript.studyingCount})` }]
+                    : []),
                   { id: 'waiting', label: `Đợi điểm (${transcript.waitingCount})` },
                   { id: 'passed', label: `Đã đạt (${transcript.passedCount})` },
                   { id: 'failed', label: `Học lại (${transcript.failedCount})` },
@@ -846,7 +967,9 @@ export function GradesTabView({
                                       </Text>
                                     ) : null}
                                     <Text style={[styles.courseCredits, { color: theme.textMuted }]}>
-                                      · {formatScoreCompact(course.credits)} TC
+                                      {course.credits > 0
+                                        ? `· ${formatScoreCompact(course.credits)} TC`
+                                        : '· Chưa rõ TC'}
                                     </Text>
                                     {isUnread ? (
                                       <View
@@ -938,6 +1061,21 @@ export function GradesTabView({
                                       </Text>
                                     </View>
                                   ) : null}
+                                  {course.examBadgeText ? (
+                                    <View
+                                      style={[
+                                        styles.statusPill,
+                                        {
+                                          backgroundColor: theme.wellBg,
+                                          borderColor: theme.wellBorder,
+                                        },
+                                      ]}
+                                    >
+                                      <Text style={[styles.statusPillText, { color: theme.textSecondary }]}>
+                                        {course.examBadgeText}
+                                      </Text>
+                                    </View>
+                                  ) : null}
                                 </View>
                                 <Text style={[styles.expandHint, { color: theme.textMuted }]}>
                                   {isExpanded ? 'Thu gọn ▴' : 'Chi tiết ▾'}
@@ -953,6 +1091,16 @@ export function GradesTabView({
                                     },
                                   ]}
                                 >
+                                  {course.isSynthesizedFromTimetable ? (
+                                    <Text style={[styles.noteLine, { color: theme.accentText }]}>
+                                      Tự động ghép từ Thời khóa biểu / Lịch thi học kỳ hiện tại (bảng điểm AAO chưa tạo dòng).
+                                    </Text>
+                                  ) : null}
+                                  {course.examBadgeText ? (
+                                    <Text style={[styles.noteLine, { color: theme.textSecondary }]}>
+                                      Lịch thi: {course.examBadgeText}
+                                    </Text>
+                                  ) : null}
                                   {course.gradeSource === 'printed_pdf' ? (
                                     <Text style={[styles.noteLine, { color: theme.tealText }]}>
                                       Điểm được trích xuất sớm từ file In bảng điểm AAO trước khi cổng trường mở khóa chi tiết điểm thành phần.
@@ -1108,298 +1256,638 @@ export function GradesTabView({
             </Pressable>
           </GlassSurface>
 
-          {/* Block 1: Pending / Waiting-grade Courses */}
+          {/* Block 1: Studying Courses This Term (Collapsible Accordion) */}
           <GlassSurface theme={theme} variant="card" radius={22} contentStyle={styles.cardPad}>
-            <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-              1. Môn Đang học / Đợi điểm ({pendingCoursesForSim.length})
-            </Text>
-            {pendingCoursesForSim.length === 0 ? (
-              <Text style={[styles.compEmpty, { color: theme.textMuted }]}>
-                Hiện không có môn nào đang đợi điểm tính GPA.
-              </Text>
-            ) : (
-              pendingCoursesForSim.map((course) => {
-                const ov = simState.overrides[course.courseKey];
-                return (
+            <Pressable
+              onPress={() => toggleSimSection('studying')}
+              style={styles.accordionHeader}
+            >
+              <View style={styles.accordionTitleWrap}>
+                <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+                  1. Môn đang học kỳ này ({studyingCoursesForSim.length})
+                </Text>
+                {simBadgeCounts.studying > 0 ? (
                   <View
-                    key={course.courseKey}
-                    style={[styles.simCourseBox, { backgroundColor: theme.wellBg, borderColor: theme.wellBorder }]}
+                    style={[
+                      styles.newBadge,
+                      { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder },
+                    ]}
                   >
-                    <View style={styles.simCourseTop}>
-                      <View style={styles.flex}>
-                        <Text style={[styles.courseCode, { color: theme.accent }]}>
-                          {course.code} · {formatScoreCompact(course.credits)} TC
-                        </Text>
-                        <Text style={[styles.courseName, { color: theme.textPrimary }]} numberOfLines={2}>
-                          {course.name}
-                        </Text>
+                    <Text style={[styles.newBadgeText, { color: theme.accentText }]}>
+                      Đang giả lập {simBadgeCounts.studying}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text style={[styles.semChevron, { color: theme.textSecondary }]}>
+                {expandedSimSections.studying ? '▾' : '▸'}
+              </Text>
+            </Pressable>
+
+            {expandedSimSections.studying ? (
+              studyingCoursesForSim.length === 0 ? (
+                <Text style={[styles.compEmpty, { color: theme.textMuted }]}>
+                  Hiện không có môn nào đang học tính GPA trong học kỳ này.
+                </Text>
+              ) : (
+                studyingCoursesForSim.map((course) => {
+                  const ov = simState.overrides[course.courseKey];
+                  return (
+                    <View
+                      key={course.courseKey}
+                      style={[styles.simCourseBox, { backgroundColor: theme.wellBg, borderColor: theme.wellBorder }]}
+                    >
+                      <View style={styles.simCourseTop}>
+                        <View style={styles.flex}>
+                          <Text style={[styles.courseCode, { color: theme.accent }]}>
+                            {course.code} · {formatScoreCompact(course.credits)} TC
+                          </Text>
+                          <Text style={[styles.courseName, { color: theme.textPrimary }]} numberOfLines={2}>
+                            {course.name}
+                          </Text>
+                          {course.examBadgeText ? (
+                            <Text style={[styles.noteLine, { color: theme.textMuted }]}>
+                              {course.examBadgeText}
+                            </Text>
+                          ) : null}
+                        </View>
+                        <TextInput
+                          style={[
+                            styles.scoreInput,
+                            {
+                              color: theme.textPrimary,
+                              backgroundColor: theme.inputBg,
+                              borderColor: theme.inputBorder,
+                            },
+                          ]}
+                          value={pendingScoreDrafts[course.courseKey] ?? (ov ? formatScoreCompact(ov.grade10) : '')}
+                          onChangeText={(txt) => handleApplyNumericOverride(course, 'pending', txt)}
+                          placeholder="0-10"
+                          placeholderTextColor={theme.textMuted}
+                          keyboardType="decimal-pad"
+                        />
                       </View>
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.letterRow}>
+                        {EIU_GRADE_SCALE.map((entry) => {
+                          const active = ov?.letterGrade === entry.letter;
+                          return (
+                            <Pressable
+                              key={entry.letter}
+                              onPress={() => handleSetOverrideLetter(course, 'pending', entry.letter)}
+                              style={[
+                                styles.letterChip,
+                                {
+                                  backgroundColor: active ? theme.accentStrong : theme.inputBg,
+                                  borderColor: active ? theme.accentStrong : theme.inputBorder,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.letterChipText,
+                                  { color: active ? '#FFFFFF' : theme.textSecondary },
+                                ]}
+                              >
+                                {entry.letter}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </ScrollView>
+                    </View>
+                  );
+                })
+              )
+            ) : null}
+          </GlassSurface>
+
+          {/* Block 2: Waiting-grade Courses (Collapsible Accordion) */}
+          <GlassSurface theme={theme} variant="card" radius={22} contentStyle={styles.cardPad}>
+            <Pressable
+              onPress={() => toggleSimSection('waiting')}
+              style={styles.accordionHeader}
+            >
+              <View style={styles.accordionTitleWrap}>
+                <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+                  2. Môn đang đợi điểm ({waitingCoursesForSim.length})
+                </Text>
+                {simBadgeCounts.waiting > 0 ? (
+                  <View
+                    style={[
+                      styles.newBadge,
+                      { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder },
+                    ]}
+                  >
+                    <Text style={[styles.newBadgeText, { color: theme.accentText }]}>
+                      Đang giả lập {simBadgeCounts.waiting}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text style={[styles.semChevron, { color: theme.textSecondary }]}>
+                {expandedSimSections.waiting ? '▾' : '▸'}
+              </Text>
+            </Pressable>
+
+            {expandedSimSections.waiting ? (
+              waitingCoursesForSim.length === 0 ? (
+                <Text style={[styles.compEmpty, { color: theme.textMuted }]}>
+                  Hiện không có môn nào đang đợi điểm tính GPA.
+                </Text>
+              ) : (
+                waitingCoursesForSim.map((course) => {
+                  const ov = simState.overrides[course.courseKey];
+                  return (
+                    <View
+                      key={course.courseKey}
+                      style={[styles.simCourseBox, { backgroundColor: theme.wellBg, borderColor: theme.wellBorder }]}
+                    >
+                      <View style={styles.simCourseTop}>
+                        <View style={styles.flex}>
+                          <Text style={[styles.courseCode, { color: theme.accent }]}>
+                            {course.code} · {formatScoreCompact(course.credits)} TC
+                          </Text>
+                          <Text style={[styles.courseName, { color: theme.textPrimary }]} numberOfLines={2}>
+                            {course.name}
+                          </Text>
+                        </View>
+                        <TextInput
+                          style={[
+                            styles.scoreInput,
+                            {
+                              color: theme.textPrimary,
+                              backgroundColor: theme.inputBg,
+                              borderColor: theme.inputBorder,
+                            },
+                          ]}
+                          value={pendingScoreDrafts[course.courseKey] ?? (ov ? formatScoreCompact(ov.grade10) : '')}
+                          onChangeText={(txt) => handleApplyNumericOverride(course, 'pending', txt)}
+                          placeholder="0-10"
+                          placeholderTextColor={theme.textMuted}
+                          keyboardType="decimal-pad"
+                        />
+                      </View>
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.letterRow}>
+                        {EIU_GRADE_SCALE.map((entry) => {
+                          const active = ov?.letterGrade === entry.letter;
+                          return (
+                            <Pressable
+                              key={entry.letter}
+                              onPress={() => handleSetOverrideLetter(course, 'pending', entry.letter)}
+                              style={[
+                                styles.letterChip,
+                                {
+                                  backgroundColor: active ? theme.accentStrong : theme.inputBg,
+                                  borderColor: active ? theme.accentStrong : theme.inputBorder,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.letterChipText,
+                                  { color: active ? '#FFFFFF' : theme.textSecondary },
+                                ]}
+                              >
+                                {entry.letter}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </ScrollView>
+                    </View>
+                  );
+                })
+              )
+            ) : null}
+          </GlassSurface>
+
+          {/* Block 3: Retake / Improvement (Collapsible Accordion) */}
+          <GlassSurface theme={theme} variant="card" radius={22} contentStyle={styles.cardPad}>
+            <Pressable
+              onPress={() => toggleSimSection('retake')}
+              style={styles.accordionHeader}
+            >
+              <View style={styles.accordionTitleWrap}>
+                <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+                  3. Học lại / Cải thiện môn cũ ({retakeCandidates.length})
+                </Text>
+                {simBadgeCounts.retake > 0 ? (
+                  <View
+                    style={[
+                      styles.newBadge,
+                      { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder },
+                    ]}
+                  >
+                    <Text style={[styles.newBadgeText, { color: theme.accentText }]}>
+                      Đang giả lập {simBadgeCounts.retake}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text style={[styles.semChevron, { color: theme.textSecondary }]}>
+                {expandedSimSections.retake ? '▾' : '▸'}
+              </Text>
+            </Pressable>
+
+            {expandedSimSections.retake ? (
+              <>
+                <View
+                  style={[
+                    styles.searchRow,
+                    { backgroundColor: theme.inputBg, borderColor: theme.inputBorder },
+                  ]}
+                >
+                  <GridSearchIcon size={15} color={theme.textMuted} />
+                  <TextInput
+                    style={[styles.searchInput, { color: theme.textPrimary }]}
+                    value={retakeSearch}
+                    onChangeText={setRetakeSearch}
+                    placeholder="Tìm môn muốn học lại/cải thiện..."
+                    placeholderTextColor={theme.textMuted}
+                    autoCorrect={false}
+                  />
+                  {retakeSearch ? (
+                    <Pressable onPress={() => setRetakeSearch('')} hitSlop={8}>
+                      <CloseIcon size={13} color={theme.textMuted} />
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                {retakeCandidates.slice(0, retakeSearch.trim() ? 16 : 8).map((course) => {
+                  const ov = simState.overrides[course.courseKey];
+                  const isIgnored = ignoredSet.has(course.code);
+                  return (
+                    <View
+                      key={course.courseKey}
+                      style={[styles.simCourseBox, { backgroundColor: theme.wellBg, borderColor: theme.wellBorder }]}
+                    >
+                      <View style={styles.simCourseTop}>
+                        <View style={styles.flex}>
+                          <Text style={[styles.courseCode, { color: course.status === 'failed' ? theme.dangerText : theme.accent }]}>
+                            {course.code} · {formatScoreCompact(course.credits)} TC · Hiện tại: {course.letterGrade || formatScoreCompact(course.grade10)}
+                          </Text>
+                          <Text style={[styles.courseName, { color: theme.textPrimary }]} numberOfLines={2}>
+                            {course.name}
+                          </Text>
+                        </View>
+                      </View>
+                      {isIgnored ? (
+                        <Text style={[styles.noteLine, { color: theme.makeupText }]}>
+                          Điểm giả lập không cao hơn điểm cũ — giữ nguyên điểm cao hơn hiện có.
+                        </Text>
+                      ) : null}
+                      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.letterRow}>
+                        {EIU_GRADE_SCALE.filter((e) => e.letter !== 'F').map((entry) => {
+                          const active = ov?.letterGrade === entry.letter;
+                          return (
+                            <Pressable
+                              key={entry.letter}
+                              onPress={() => handleSetOverrideLetter(course, 'retake', entry.letter)}
+                              style={[
+                                styles.letterChip,
+                                {
+                                  backgroundColor: active ? theme.accentStrong : theme.inputBg,
+                                  borderColor: active ? theme.accentStrong : theme.inputBorder,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.letterChipText,
+                                  { color: active ? '#FFFFFF' : theme.textSecondary },
+                                ]}
+                              >
+                                {entry.letter}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </ScrollView>
+                    </View>
+                  );
+                })}
+              </>
+            ) : null}
+          </GlassSurface>
+
+          {/* Block 4: Searchable Hypothetical Courses (Collapsible Accordion) */}
+          <GlassSurface theme={theme} variant="card" radius={22} contentStyle={styles.cardPad}>
+            <Pressable
+              onPress={() => toggleSimSection('custom')}
+              style={styles.accordionHeader}
+            >
+              <View style={styles.accordionTitleWrap}>
+                <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+                  4. Thêm môn dự kiến kỳ tới
+                </Text>
+                {simBadgeCounts.custom > 0 ? (
+                  <View
+                    style={[
+                      styles.newBadge,
+                      { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder },
+                    ]}
+                  >
+                    <Text style={[styles.newBadgeText, { color: theme.accentText }]}>
+                      {simBadgeCounts.custom} môn
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+              <Text style={[styles.semChevron, { color: theme.textSecondary }]}>
+                {expandedSimSections.custom ? '▾' : '▸'}
+              </Text>
+            </Pressable>
+
+            {expandedSimSections.custom ? (
+              <>
+                {!manualCustomMode ? (
+                  <>
+                    <View
+                      style={[
+                        styles.searchRow,
+                        { backgroundColor: theme.inputBg, borderColor: theme.inputBorder },
+                      ]}
+                    >
+                      <GridSearchIcon size={15} color={theme.textMuted} />
+                      <TextInput
+                        style={[styles.searchInput, { color: theme.textPrimary }]}
+                        value={catalogSearchQuery}
+                        onChangeText={(txt) => {
+                          setCatalogSearchQuery(txt);
+                          if (
+                            selectedCatalogCourse &&
+                            txt.trim().toLowerCase() !==
+                              `${selectedCatalogCourse.code} · ${selectedCatalogCourse.name}`.toLowerCase()
+                          ) {
+                            setSelectedCatalogCourse(null);
+                          }
+                        }}
+                        placeholder="Tìm mã hoặc tên môn trong CTĐT EIU..."
+                        placeholderTextColor={theme.textMuted}
+                        autoCorrect={false}
+                      />
+                      {catalogSearchQuery ? (
+                        <Pressable
+                          onPress={() => {
+                            setCatalogSearchQuery('');
+                            setSelectedCatalogCourse(null);
+                          }}
+                          hitSlop={8}
+                        >
+                          <CloseIcon size={13} color={theme.textMuted} />
+                        </Pressable>
+                      ) : null}
+                    </View>
+
+                    {selectedCatalogCourse ? (
+                      <View
+                        style={[
+                          styles.selectedCatalogBox,
+                          { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder },
+                        ]}
+                      >
+                        <View style={styles.flex}>
+                          <Text style={[styles.courseCode, { color: theme.accentText }]}>
+                            Đã chọn: {selectedCatalogCourse.code} · {selectedCatalogCourse.credits} TC
+                          </Text>
+                          <Text style={[styles.courseName, { color: theme.textPrimary }]} numberOfLines={2}>
+                            {selectedCatalogCourse.name}
+                          </Text>
+                        </View>
+                        <Pressable
+                          onPress={() => {
+                            setSelectedCatalogCourse(null);
+                            setCatalogSearchQuery('');
+                          }}
+                          hitSlop={8}
+                        >
+                          <CloseIcon size={13} color={theme.accentText} />
+                        </Pressable>
+                      </View>
+                    ) : (
+                      <View style={styles.catalogList}>
+                        {catalogMatches.length === 0 ? (
+                          <Text style={[styles.compEmpty, { color: theme.textMuted }]}>
+                            Không tìm thấy môn phù hợp trong danh mục.
+                          </Text>
+                        ) : (
+                          catalogMatches.map((opt) => {
+                            const statusLabel =
+                              opt.studentStatus === 'passed'
+                                ? 'Đã học'
+                                : opt.studentStatus === 'studying'
+                                  ? 'Đang học'
+                                  : opt.studentStatus === 'waiting'
+                                    ? 'Đợi điểm'
+                                    : opt.studentStatus === 'failed'
+                                      ? 'Học lại'
+                                      : 'Chưa học';
+                            return (
+                              <Pressable
+                                key={opt.code}
+                                onPress={() => {
+                                  setSelectedCatalogCourse(opt);
+                                  setCustomDraftCredits(opt.credits);
+                                  setCatalogSearchQuery(`${opt.code} · ${opt.name}`);
+                                }}
+                                style={[
+                                  styles.catalogRow,
+                                  { backgroundColor: theme.wellBg, borderColor: theme.wellBorder },
+                                ]}
+                              >
+                                <View style={styles.flex}>
+                                  <Text style={[styles.courseCode, { color: theme.accent }]}>
+                                    {opt.code} · {opt.credits} TC
+                                  </Text>
+                                  <Text style={[styles.courseName, { color: theme.textPrimary }]} numberOfLines={1}>
+                                    {opt.name}
+                                  </Text>
+                                </View>
+                                <Text style={[styles.statusPillText, { color: theme.textMuted }]}>
+                                  {statusLabel}
+                                </Text>
+                              </Pressable>
+                            );
+                          })
+                        )}
+                      </View>
+                    )}
+
+                    <View style={styles.customFormRow}>
+                      <Text style={[styles.compLabel, { color: theme.textSecondary }]}>
+                        Điểm số dự kiến (tùy chọn):
+                      </Text>
                       <TextInput
                         style={[
                           styles.scoreInput,
-                          {
-                            color: theme.textPrimary,
-                            backgroundColor: theme.inputBg,
-                            borderColor: theme.inputBorder,
-                          },
+                          { color: theme.textPrimary, backgroundColor: theme.inputBg, borderColor: theme.inputBorder },
                         ]}
-                        value={pendingScoreDrafts[course.courseKey] ?? (ov ? formatScoreCompact(ov.grade10) : '')}
-                        onChangeText={(txt) => handleApplyNumericOverride(course, 'pending', txt)}
+                        value={customDraftScore10}
+                        onChangeText={setCustomDraftScore10}
                         placeholder="0-10"
                         placeholderTextColor={theme.textMuted}
                         keyboardType="decimal-pad"
                       />
                     </View>
-                    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.letterRow}>
-                      {EIU_GRADE_SCALE.map((entry) => {
-                        const active = ov?.letterGrade === entry.letter;
-                        return (
-                          <Pressable
-                            key={entry.letter}
-                            onPress={() => handleSetOverrideLetter(course, 'pending', entry.letter)}
-                            style={[
-                              styles.letterChip,
-                              {
-                                backgroundColor: active ? theme.accentStrong : theme.inputBg,
-                                borderColor: active ? theme.accentStrong : theme.inputBorder,
-                              },
-                            ]}
-                          >
-                            <Text
+
+                    <Pressable
+                      onPress={() => setManualCustomMode(true)}
+                      style={styles.inlineLinkBtn}
+                    >
+                      <Text style={[styles.noteLine, { color: theme.accent }]}>
+                        Môn ngoài danh mục? Tự nhập tên & tín chỉ →
+                      </Text>
+                    </Pressable>
+                  </>
+                ) : (
+                  <>
+                    <View style={styles.customFormRow}>
+                      <TextInput
+                        style={[
+                          styles.searchInputBox,
+                          styles.flex,
+                          { color: theme.textPrimary, backgroundColor: theme.inputBg, borderColor: theme.inputBorder },
+                        ]}
+                        value={customDraftName}
+                        onChangeText={setCustomDraftName}
+                        placeholder="Tên môn (vd: Môn chuyên đề mới)"
+                        placeholderTextColor={theme.textMuted}
+                      />
+                      <TextInput
+                        style={[
+                          styles.scoreInput,
+                          { color: theme.textPrimary, backgroundColor: theme.inputBg, borderColor: theme.inputBorder },
+                        ]}
+                        value={customDraftScore10}
+                        onChangeText={setCustomDraftScore10}
+                        placeholder="0-10"
+                        placeholderTextColor={theme.textMuted}
+                        keyboardType="decimal-pad"
+                      />
+                    </View>
+
+                    <View style={styles.creditRow}>
+                      <Text style={[styles.compLabel, { color: theme.textSecondary }]}>Tín chỉ:</Text>
+                      <View style={styles.creditChips}>
+                        {CUSTOM_CREDIT_OPTIONS.map((cr) => {
+                          const active = customDraftCredits === cr;
+                          return (
+                            <Pressable
+                              key={cr}
+                              onPress={() => setCustomDraftCredits(cr)}
                               style={[
-                                styles.letterChipText,
-                                { color: active ? '#FFFFFF' : theme.textSecondary },
+                                styles.creditChip,
+                                {
+                                  backgroundColor: active ? theme.accentSoftBg : theme.wellBg,
+                                  borderColor: active ? theme.accent : theme.wellBorder,
+                                },
                               ]}
                             >
-                              {entry.letter}
-                            </Text>
-                          </Pressable>
-                        );
-                      })}
-                    </ScrollView>
-                  </View>
-                );
-              })
-            )}
-          </GlassSurface>
-
-          {/* Block 2: Retake / Improvement */}
-          <GlassSurface theme={theme} variant="card" radius={22} contentStyle={styles.cardPad}>
-            <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-              2. Thử Học lại / Cải thiện môn cũ
-            </Text>
-            <View
-              style={[
-                styles.searchRow,
-                { backgroundColor: theme.inputBg, borderColor: theme.inputBorder },
-              ]}
-            >
-              <GridSearchIcon size={15} color={theme.textMuted} />
-              <TextInput
-                style={[styles.searchInput, { color: theme.textPrimary }]}
-                value={retakeSearch}
-                onChangeText={setRetakeSearch}
-                placeholder="Tìm môn muốn học lại/cải thiện..."
-                placeholderTextColor={theme.textMuted}
-                autoCorrect={false}
-              />
-              {retakeSearch ? (
-                <Pressable onPress={() => setRetakeSearch('')} hitSlop={8}>
-                  <CloseIcon size={13} color={theme.textMuted} />
-                </Pressable>
-              ) : null}
-            </View>
-
-            {retakeCandidates.slice(0, retakeSearch.trim() ? 16 : 8).map((course) => {
-              const ov = simState.overrides[course.courseKey];
-              const isIgnored = ignoredSet.has(course.code);
-              return (
-                <View
-                  key={course.courseKey}
-                  style={[styles.simCourseBox, { backgroundColor: theme.wellBg, borderColor: theme.wellBorder }]}
-                >
-                  <View style={styles.simCourseTop}>
-                    <View style={styles.flex}>
-                      <Text style={[styles.courseCode, { color: course.status === 'failed' ? theme.dangerText : theme.accent }]}>
-                        {course.code} · {formatScoreCompact(course.credits)} TC · Hiện tại: {course.letterGrade || formatScoreCompact(course.grade10)}
-                      </Text>
-                      <Text style={[styles.courseName, { color: theme.textPrimary }]} numberOfLines={2}>
-                        {course.name}
-                      </Text>
+                              <Text
+                                style={[
+                                  styles.letterChipText,
+                                  { color: active ? theme.accentText : theme.textSecondary },
+                                ]}
+                              >
+                                {cr}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
                     </View>
-                  </View>
-                  {isIgnored ? (
-                    <Text style={[styles.noteLine, { color: theme.makeupText }]}>
-                      Điểm giả lập không cao hơn điểm cũ — giữ nguyên điểm cao hơn hiện có.
-                    </Text>
-                  ) : null}
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.letterRow}>
-                    {EIU_GRADE_SCALE.filter((e) => e.letter !== 'F').map((entry) => {
-                      const active = ov?.letterGrade === entry.letter;
-                      return (
-                        <Pressable
-                          key={entry.letter}
-                          onPress={() => handleSetOverrideLetter(course, 'retake', entry.letter)}
-                          style={[
-                            styles.letterChip,
-                            {
-                              backgroundColor: active ? theme.accentStrong : theme.inputBg,
-                              borderColor: active ? theme.accentStrong : theme.inputBorder,
-                            },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.letterChipText,
-                              { color: active ? '#FFFFFF' : theme.textSecondary },
-                            ]}
-                          >
-                            {entry.letter}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </ScrollView>
-                </View>
-              );
-            })}
-          </GlassSurface>
 
-          {/* Block 3: Custom Hypothetical Courses */}
-          <GlassSurface theme={theme} variant="card" radius={22} contentStyle={styles.cardPad}>
-            <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
-              3. Thêm môn dự kiến kỳ tới
-            </Text>
-
-            <View style={styles.customFormRow}>
-              <TextInput
-                style={[
-                  styles.searchInputBox,
-                  styles.flex,
-                  { color: theme.textPrimary, backgroundColor: theme.inputBg, borderColor: theme.inputBorder },
-                ]}
-                value={customDraftName}
-                onChangeText={setCustomDraftName}
-                placeholder="Tên môn (tùy chọn, vd: CSE 301)"
-                placeholderTextColor={theme.textMuted}
-              />
-              <TextInput
-                style={[
-                  styles.scoreInput,
-                  { color: theme.textPrimary, backgroundColor: theme.inputBg, borderColor: theme.inputBorder },
-                ]}
-                value={customDraftScore10}
-                onChangeText={setCustomDraftScore10}
-                placeholder="0-10"
-                placeholderTextColor={theme.textMuted}
-                keyboardType="decimal-pad"
-              />
-            </View>
-
-            <View style={styles.creditRow}>
-              <Text style={[styles.compLabel, { color: theme.textSecondary }]}>Tín chỉ:</Text>
-              <View style={styles.creditChips}>
-                {CUSTOM_CREDIT_OPTIONS.map((cr) => {
-                  const active = customDraftCredits === cr;
-                  return (
                     <Pressable
-                      key={cr}
-                      onPress={() => setCustomDraftCredits(cr)}
-                      style={[
-                        styles.creditChip,
-                        {
-                          backgroundColor: active ? theme.accentSoftBg : theme.wellBg,
-                          borderColor: active ? theme.accent : theme.wellBorder,
-                        },
-                      ]}
+                      onPress={() => setManualCustomMode(false)}
+                      style={styles.inlineLinkBtn}
                     >
-                      <Text
+                      <Text style={[styles.noteLine, { color: theme.accent }]}>
+                        ← Quay lại tìm trong danh mục môn EIU
+                      </Text>
+                    </Pressable>
+                  </>
+                )}
+
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.letterRow}>
+                  {EIU_GRADE_SCALE.map((entry) => {
+                    const active = !customDraftScore10.trim() && customDraftLetter === entry.letter;
+                    return (
+                      <Pressable
+                        key={entry.letter}
+                        onPress={() => {
+                          setCustomDraftLetter(entry.letter);
+                          setCustomDraftScore10('');
+                        }}
                         style={[
-                          styles.letterChipText,
-                          { color: active ? theme.accentText : theme.textSecondary },
+                          styles.letterChip,
+                          {
+                            backgroundColor: active ? theme.accentStrong : theme.inputBg,
+                            borderColor: active ? theme.accentStrong : theme.inputBorder,
+                          },
                         ]}
                       >
-                        {cr}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            </View>
+                        <Text
+                          style={[
+                            styles.letterChipText,
+                            { color: active ? '#FFFFFF' : theme.textSecondary },
+                          ]}
+                        >
+                          {entry.letter}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
 
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.letterRow}>
-              {EIU_GRADE_SCALE.map((entry) => {
-                const active = !customDraftScore10.trim() && customDraftLetter === entry.letter;
-                return (
-                  <Pressable
-                    key={entry.letter}
-                    onPress={() => {
-                      setCustomDraftLetter(entry.letter);
-                      setCustomDraftScore10('');
-                    }}
-                    style={[
-                      styles.letterChip,
-                      {
-                        backgroundColor: active ? theme.accentStrong : theme.inputBg,
-                        borderColor: active ? theme.accentStrong : theme.inputBorder,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.letterChipText,
-                        { color: active ? '#FFFFFF' : theme.textSecondary },
-                      ]}
-                    >
-                      {entry.letter}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
+                <Pressable
+                  onPress={handleAddCustomCourse}
+                  disabled={!manualCustomMode && !selectedCatalogCourse}
+                  style={[
+                    styles.primaryMiniBtn,
+                    {
+                      backgroundColor: theme.accentSoftBg,
+                      borderColor: theme.accentSoftBorder,
+                      opacity: !manualCustomMode && !selectedCatalogCourse ? 0.55 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.primaryMiniBtnText, { color: theme.accentText }]}>
+                    + Thêm môn dự kiến
+                  </Text>
+                </Pressable>
 
-            <Pressable
-              onPress={handleAddCustomCourse}
-              style={[
-                styles.primaryMiniBtn,
-                { backgroundColor: theme.accentSoftBg, borderColor: theme.accentSoftBorder },
-              ]}
-            >
-              <Text style={[styles.primaryMiniBtnText, { color: theme.accentText }]}>
-                + Thêm môn dự kiến
-              </Text>
-            </Pressable>
-
-            {simState.customCourses.length > 0 ? (
-              <View style={styles.customList}>
-                {simState.customCourses.map((custom) => (
-                  <View
-                    key={custom.id}
-                    style={[styles.customItem, { backgroundColor: theme.wellBg, borderColor: theme.wellBorder }]}
-                  >
-                    <View style={styles.flex}>
-                      <Text style={[styles.courseName, { color: theme.textPrimary }]} numberOfLines={1}>
-                        {custom.name}
-                      </Text>
-                      <Text style={[styles.semMeta, { color: theme.textMuted }]}>
-                        {custom.credits} TC · Dự kiến {custom.letterGrade} ({custom.grade4.toFixed(1)} · {formatScoreCompact(custom.grade10)})
-                      </Text>
-                    </View>
-                    <Pressable
-                      onPress={() =>
-                        persistSim((prev) => ({
-                          ...prev,
-                          customCourses: prev.customCourses.filter((x) => x.id !== custom.id),
-                        }))
-                      }
-                      hitSlop={8}
-                      accessibilityLabel="Xóa môn dự kiến"
-                    >
-                      <CloseIcon size={14} color={theme.textMuted} />
-                    </Pressable>
+                {simState.customCourses.length > 0 ? (
+                  <View style={styles.customList}>
+                    {simState.customCourses.map((custom) => (
+                      <View
+                        key={custom.id}
+                        style={[styles.customItem, { backgroundColor: theme.wellBg, borderColor: theme.wellBorder }]}
+                      >
+                        <View style={styles.flex}>
+                          <Text style={[styles.courseName, { color: theme.textPrimary }]} numberOfLines={1}>
+                            {custom.name}
+                          </Text>
+                          <Text style={[styles.semMeta, { color: theme.textMuted }]}>
+                            {custom.credits} TC · Dự kiến {custom.letterGrade} ({custom.grade4.toFixed(1)} · {formatScoreCompact(custom.grade10)})
+                          </Text>
+                        </View>
+                        <Pressable
+                          onPress={() =>
+                            persistSim((prev) => ({
+                              ...prev,
+                              customCourses: prev.customCourses.filter((x) => x.id !== custom.id),
+                            }))
+                          }
+                          hitSlop={8}
+                          accessibilityLabel="Xóa môn dự kiến"
+                        >
+                          <CloseIcon size={14} color={theme.textMuted} />
+                        </Pressable>
+                      </View>
+                    ))}
                   </View>
-                ))}
-              </View>
+                ) : null}
+              </>
             ) : null}
           </GlassSurface>
         </>
@@ -1864,5 +2352,45 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     paddingHorizontal: 11,
     paddingVertical: 8,
+  },
+  accordionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  accordionTitleWrap: {
+    flex: 1,
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 6,
+  },
+  selectedCatalogBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    borderRadius: 13,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+  },
+  catalogList: {
+    gap: 6,
+  },
+  catalogRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  },
+  inlineLinkBtn: {
+    alignSelf: 'flex-start',
+    paddingVertical: 2,
   },
 });

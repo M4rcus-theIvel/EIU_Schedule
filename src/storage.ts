@@ -1,6 +1,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
+import { EXAMS_CACHE_SCHEMA_VERSION, mergeSemesterExamRecord } from './exams/examLogic.ts';
+import type { CachedExamSchedule, SemesterExamRecord } from './exams/types.ts';
 import { mergeGradeChangeHistory } from './grades/gradeLogic.ts';
 import type { CachedGrades, GpaSimulationState, GradeChange } from './grades/types.ts';
 import { normalizeCourseCode } from './registration/builtInAuditPresets.ts';
@@ -37,15 +39,27 @@ const KEY_THEME_PREF = 'eiu_theme_preference';
 const KEY_CHANGE_HISTORY = 'eiu_change_history';
 const KEY_LAST_AUTH_METHOD = 'eiu_last_auth_method';
 const KEY_CACHED_GRADES = 'eiu_cached_grades_v1';
+const KEY_CACHED_EXAMS = 'eiu_cached_exams_v1';
 const KEY_GRADE_NOTIF_MODE = 'eiu_grade_notif_mode';
 const KEY_GPA_SIM_PREFIX = 'eiu_gpa_sim_v1_';
 const MAX_CHANGE_HISTORY_ITEMS = 80;
+const MAX_CACHED_EXAM_SEMESTERS = 8;
 
 let historyWriteChain: Promise<void> = Promise.resolve();
+let examCacheWriteChain: Promise<void> = Promise.resolve();
 
 function enqueueHistoryMutation<T>(task: () => Promise<T>): Promise<T> {
   const next = historyWriteChain.then(task, task);
   historyWriteChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+function enqueueExamCacheMutation<T>(task: () => Promise<T>): Promise<T> {
+  const next = examCacheWriteChain.then(task, task);
+  examCacheWriteChain = next.then(
     () => undefined,
     () => undefined,
   );
@@ -391,6 +405,118 @@ export async function clearCachedGrades(): Promise<void> {
   } catch {
     // Ignore storage cleanup errors
   }
+}
+
+export async function loadCachedExamSchedule(): Promise<CachedExamSchedule | null> {
+  try {
+    const raw = await AsyncStorage.getItem(KEY_CACHED_EXAMS);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedExamSchedule>;
+    if (!parsed || typeof parsed.studentId !== 'string') return null;
+    return {
+      studentId: parsed.studentId,
+      activeSemesterCode:
+        typeof parsed.activeSemesterCode === 'number' && Number.isFinite(parsed.activeSemesterCode)
+          ? parsed.activeSemesterCode
+          : null,
+      semesters: Array.isArray(parsed.semesters) ? parsed.semesters : [],
+      bySemester:
+        parsed.bySemester && typeof parsed.bySemester === 'object' && !Array.isArray(parsed.bySemester)
+          ? parsed.bySemester
+          : {},
+      lastSyncedAt: typeof parsed.lastSyncedAt === 'string' ? parsed.lastSyncedAt : '',
+      schemaVersion: typeof parsed.schemaVersion === 'number' ? parsed.schemaVersion : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function upsertCachedSemesterExamRecord(params: {
+  studentId: string;
+  activeSemesterCode?: number | null;
+  semesters?: CachedExamSchedule['semesters'];
+  record: SemesterExamRecord;
+  hasFinalData: boolean;
+  hasMidtermData: boolean;
+  syncedAtIso: string;
+}): Promise<CachedExamSchedule> {
+  return enqueueExamCacheMutation(async () => {
+    const prevRaw = await loadCachedExamSchedule();
+    const prev =
+      prevRaw &&
+      prevRaw.studentId === params.studentId &&
+      prevRaw.schemaVersion === EXAMS_CACHE_SCHEMA_VERSION
+        ? prevRaw
+        : null;
+
+    const semKey = String(params.record.semesterCode);
+    const mergedRecord = mergeSemesterExamRecord(prev?.bySemester[semKey], {
+      record: params.record,
+      hasFinalData: params.hasFinalData,
+      hasMidtermData: params.hasMidtermData,
+    });
+
+    const nextActiveCode =
+      params.activeSemesterCode !== undefined
+        ? params.activeSemesterCode
+        : prev?.activeSemesterCode ?? params.record.semesterCode;
+
+    const nextBySemester: Record<string, SemesterExamRecord> = {
+      ...(prev?.bySemester ?? {}),
+      [semKey]: mergedRecord,
+    };
+
+    const allKeys = Object.keys(nextBySemester);
+    if (allKeys.length > MAX_CACHED_EXAM_SEMESTERS) {
+      const keepKey = nextActiveCode !== null ? String(nextActiveCode) : '';
+      const sortedRest = allKeys
+        .filter((k) => k !== keepKey)
+        .sort((a, b) => {
+          const ta = Date.parse(nextBySemester[a]?.fetchedAt ?? '') || 0;
+          const tb = Date.parse(nextBySemester[b]?.fetchedAt ?? '') || 0;
+          return tb - ta;
+        });
+      const allowed = new Set<string>();
+      if (keepKey && nextBySemester[keepKey]) allowed.add(keepKey);
+      for (const k of sortedRest) {
+        if (allowed.size >= MAX_CACHED_EXAM_SEMESTERS) break;
+        allowed.add(k);
+      }
+      for (const k of allKeys) {
+        if (!allowed.has(k)) delete nextBySemester[k];
+      }
+    }
+
+    const nextCache: CachedExamSchedule = {
+      studentId: params.studentId,
+      activeSemesterCode: nextActiveCode,
+      semesters:
+        params.semesters && params.semesters.length > 0
+          ? params.semesters
+          : prev?.semesters ?? [],
+      bySemester: nextBySemester,
+      lastSyncedAt: params.syncedAtIso,
+      schemaVersion: EXAMS_CACHE_SCHEMA_VERSION,
+    };
+
+    try {
+      await AsyncStorage.setItem(KEY_CACHED_EXAMS, JSON.stringify(nextCache));
+    } catch {
+      // Gracefully handle storage quota errors
+    }
+    return nextCache;
+  });
+}
+
+export function clearCachedExamSchedule(): Promise<void> {
+  return enqueueExamCacheMutation(async () => {
+    try {
+      await AsyncStorage.removeItem(KEY_CACHED_EXAMS);
+    } catch {
+      // Ignore storage cleanup errors
+    }
+  });
 }
 
 export async function loadGradeNotificationMode(): Promise<GradeNotificationMode> {

@@ -1,9 +1,11 @@
+import { summarizeCourseFinalExamState } from '../exams/examLogic.ts';
 import { summarizeTranscriptGpa } from '../registration/auditParser.ts';
 import {
   getEquivalentCourseCodes,
   normalizeCourseCode,
 } from '../registration/builtInAuditPresets.ts';
 import type { EiuGradeCourseItem, EiuGradesData } from '../registration/types.ts';
+import { formatDateInHoChiMinh, parseEiuDateToYmd } from '../timetableLogic.ts';
 import type {
   GradeNotificationMode,
   StoredTimetableChange,
@@ -15,6 +17,8 @@ import type {
   CourseGradeSource,
   EarlyPdfGradeEntry,
   EiuLetterGrade,
+  GpaSimCourseOverride,
+  GpaSimCustomCourse,
   GpaSimulationResult,
   GpaSimulationState,
   GradeChange,
@@ -23,6 +27,7 @@ import type {
   NormalizedTranscriptCourse,
   NormalizedTranscriptSemester,
   TranscriptCourseStatus,
+  TranscriptRealtimeContext,
 } from './types.ts';
 
 export const GRADES_CACHE_SCHEMA_VERSION = 1;
@@ -281,6 +286,7 @@ function detectScale10Factor(grades: EiuGradesData | null): 10 | 100 {
 export function normalizeTranscript(
   grades: EiuGradesData | null,
   earlyGrades?: Record<string, EarlyPdfGradeEntry> | null,
+  realtimeContext?: TranscriptRealtimeContext,
 ): NormalizedTranscript {
   const summary = summarizeTranscriptGpa(grades);
   const scale10Factor = detectScale10Factor(grades);
@@ -298,12 +304,6 @@ export function normalizeTranscript(
   });
 
   const semesters: NormalizedTranscriptSemester[] = [];
-  let passedCount = 0;
-  let waitingCount = 0;
-  let failedCount = 0;
-  let totalCourseCount = 0;
-  let computedEarnedFallback = 0;
-  const bestStatusByCode = new Map<string, { status: TranscriptCourseStatus; credits: number }>();
 
   for (const sem of sortedRawSems) {
     const semesterCode = String(sem.hoc_ky ?? '').trim();
@@ -412,21 +412,6 @@ export function normalizeTranscript(
         notes,
       };
       courses.push(course);
-      totalCourseCount += 1;
-
-      const prevBest = bestStatusByCode.get(code);
-      const isPassing = status === 'passed' || status === 'exempt_pass';
-      if (!prevBest) {
-        bestStatusByCode.set(code, { status, credits });
-      } else if (isPassing && prevBest.status !== 'passed' && prevBest.status !== 'exempt_pass') {
-        bestStatusByCode.set(code, { status, credits });
-      } else if (
-        status === 'failed' &&
-        prevBest.status !== 'passed' &&
-        prevBest.status !== 'exempt_pass'
-      ) {
-        bestStatusByCode.set(code, { status, credits });
-      }
     }
 
     if (courses.length === 0) continue;
@@ -444,8 +429,230 @@ export function normalizeTranscript(
       hiddenGradeHint: null,
       courses,
     };
-    semesterObj.hiddenGradeHint = computeRemainingSemesterHint(semesterObj);
     semesters.push(semesterObj);
+  }
+
+  // Optional realtime enrichment: synthesize active-semester courses & classify `studying` vs `waiting`
+  if (realtimeContext) {
+    const nowMs = realtimeContext.nowMs ?? Date.now();
+    const todayYmd = formatDateInHoChiMinh(new Date(nowMs));
+    const examCache = realtimeContext.examSchedule ?? null;
+    const activeSemCode =
+      realtimeContext.activeSemesterCode ?? examCache?.activeSemesterCode ?? null;
+
+    if (activeSemCode !== null && Number.isFinite(activeSemCode)) {
+      const activeSemStr = String(activeSemCode);
+      const activeSemMeta = examCache?.semesters?.find((s) => s.hoc_ky === activeSemCode);
+      const endYmd =
+        realtimeContext.activeSemesterEndYmd ||
+        parseEiuDateToYmd(activeSemMeta?.ngay_ket_thuc_hk) ||
+        '';
+      const activeSemName =
+        realtimeContext.activeSemesterName ||
+        activeSemMeta?.ten_hoc_ky ||
+        `HK ${activeSemCode}`;
+
+      const activeExams = examCache?.bySemester?.[activeSemStr]?.items ?? [];
+      const timetableMatchesActive =
+        realtimeContext.timetableSemesterCode != null &&
+        realtimeContext.timetableSemesterCode === activeSemCode;
+      const matchingSessions = timetableMatchesActive
+        ? (realtimeContext.timetableSessions ?? []).filter((s) => !s.isCancelled)
+        : [];
+
+      let isActiveSemesterOngoing = false;
+      if (endYmd) {
+        const endEpoch = Date.parse(`${endYmd}T23:59:59+07:00`);
+        isActiveSemesterOngoing = !Number.isNaN(endEpoch) && nowMs <= endEpoch;
+      } else {
+        const hasFutureSession = matchingSessions.some((s) => Boolean(s.date) && s.date >= todayYmd);
+        const hasFutureExam = activeExams.some(
+          (ex) => !ex.isPostponed && (ex.endEpochMs === null || ex.endEpochMs > nowMs),
+        );
+        isActiveSemesterOngoing = hasFutureSession || hasFutureExam;
+      }
+
+      // Synthesize active-semester courses present in timetable/exams but not yet listed by SRM grades API
+      const candidates = new Map<string, { code: string; name: string; group: string; credits: number | null }>();
+      for (const s of matchingSessions) {
+        const code = normalizeCourseCode(s.subjectCode);
+        if (!code) continue;
+        const catalogHit = realtimeContext.catalogCreditsByCode?.get(code);
+        const rawCredits =
+          s.credits !== undefined && s.credits !== null
+            ? s.credits
+            : catalogHit?.credits ?? null;
+        if (isExcludedTranscriptCourse({ code, credits: rawCredits })) continue;
+        const prev = candidates.get(code);
+        if (!prev) {
+          candidates.set(code, {
+            code,
+            name: String(s.subjectName || catalogHit?.name || code).trim() || code,
+            group: String(s.group ?? '').trim(),
+            credits: rawCredits,
+          });
+        } else if (prev.credits === null && rawCredits !== null) {
+          prev.credits = rawCredits;
+        }
+      }
+      for (const ex of activeExams) {
+        if (ex.isPostponed) continue;
+        const code = normalizeCourseCode(ex.code);
+        if (!code) continue;
+        const catalogHit = realtimeContext.catalogCreditsByCode?.get(code);
+        const rawCredits =
+          ex.credits !== undefined && ex.credits !== null
+            ? ex.credits
+            : catalogHit?.credits ?? null;
+        if (isExcludedTranscriptCourse({ code, credits: rawCredits })) continue;
+        const prev = candidates.get(code);
+        if (!prev) {
+          candidates.set(code, {
+            code,
+            name: String(ex.name || catalogHit?.name || code).trim() || code,
+            group: String(ex.examGroup ?? '').trim(),
+            credits: rawCredits,
+          });
+        } else if (prev.credits === null && rawCredits !== null) {
+          prev.credits = rawCredits;
+        }
+      }
+
+      if (candidates.size > 0) {
+        let activeSemObj = semesters.find((s) => s.semesterCode === activeSemStr);
+        const presentEquiv = new Set<string>();
+        if (activeSemObj) {
+          for (const c of activeSemObj.courses) {
+            for (const eq of getEquivalentCourseCodes(c.code)) presentEquiv.add(eq);
+            if (c.altCode) {
+              for (const eq of getEquivalentCourseCodes(c.altCode)) presentEquiv.add(eq);
+            }
+          }
+        }
+
+        const toAdd: NormalizedTranscriptCourse[] = [];
+        for (const cand of candidates.values()) {
+          const isPresent = getEquivalentCourseCodes(cand.code).some((eq) => presentEquiv.has(eq));
+          if (isPresent) continue;
+          for (const eq of getEquivalentCourseCodes(cand.code)) presentEquiv.add(eq);
+          toAdd.push({
+            courseKey: `${activeSemStr}::${cand.code}`,
+            semesterCode: activeSemStr,
+            semesterName: activeSemObj?.semesterName || activeSemName,
+            code: cand.code,
+            altCode: '',
+            name: cand.name,
+            group: cand.group,
+            credits: cand.credits ?? 0,
+            grade10: null,
+            grade4: null,
+            letterGrade: '',
+            examScore: null,
+            components: [],
+            status: 'waiting',
+            statusLabel: 'Đợi điểm',
+            excludeFromGpa: false,
+            hasFinalGrade: false,
+            hasAnyScore: false,
+            gradeSource: 'none',
+            notes: '',
+            isSynthesizedFromTimetable: true,
+          });
+        }
+
+        if (toAdd.length > 0) {
+          if (!activeSemObj) {
+            activeSemObj = {
+              semesterCode: activeSemStr,
+              semesterName: activeSemName,
+              termGpa4: null,
+              termGpa10: null,
+              termEarnedCredits: null,
+              cumGpa4: null,
+              cumGpa10: null,
+              cumEarnedCredits: null,
+              termClassification: '',
+              hiddenGradeHint: null,
+              courses: toAdd,
+            };
+            semesters.push(activeSemObj);
+            semesters.sort((a, b) => {
+              const na = Number(a.semesterCode);
+              const nb = Number(b.semesterCode);
+              if (
+                a.semesterCode !== '' &&
+                b.semesterCode !== '' &&
+                Number.isFinite(na) &&
+                Number.isFinite(nb) &&
+                na !== nb
+              ) {
+                return nb - na;
+              }
+              return b.semesterCode.localeCompare(a.semesterCode);
+            });
+          } else {
+            activeSemObj.courses.push(...toAdd);
+          }
+        }
+      }
+
+      // Refine ungraded status (`studying` vs `waiting`) and attach compact exam badges
+      for (const sem of semesters) {
+        const semNum = Number(sem.semesterCode);
+        const semExams = examCache?.bySemester?.[sem.semesterCode]?.items ?? [];
+        for (const c of sem.courses) {
+          const examSummary = summarizeCourseFinalExamState(semExams, c.code, c.altCode, nowMs);
+          if (examSummary.badgeText && c.status !== 'withdrawn') {
+            c.examBadgeText = examSummary.badgeText;
+          }
+          if (c.status !== 'waiting') continue;
+          const letterUpper = c.letterGrade.trim().toUpperCase();
+          if (letterUpper === 'I' || letterUpper === 'IP') continue;
+          if (!Number.isFinite(semNum) || semNum < activeSemCode) {
+            c.status = 'waiting';
+            c.statusLabel = 'Đợi điểm';
+            continue;
+          }
+          if (examSummary.hasFinalExam) {
+            c.status = examSummary.allFinalExamsCompleted ? 'waiting' : 'studying';
+          } else {
+            c.status = semNum > activeSemCode || isActiveSemesterOngoing ? 'studying' : 'waiting';
+          }
+          c.statusLabel = c.status === 'studying' ? 'Đang học' : 'Đợi điểm';
+        }
+      }
+    }
+  }
+
+  let passedCount = 0;
+  let studyingCount = 0;
+  let waitingCount = 0;
+  let failedCount = 0;
+  let totalCourseCount = 0;
+  let computedEarnedFallback = 0;
+  const bestStatusByCode = new Map<string, { status: TranscriptCourseStatus; credits: number }>();
+
+  for (const sem of semesters) {
+    sem.hiddenGradeHint = computeRemainingSemesterHint(sem);
+    for (const c of sem.courses) {
+      totalCourseCount += 1;
+      if (c.status === 'studying') studyingCount += 1;
+      else if (c.status === 'waiting') waitingCount += 1;
+
+      const prevBest = bestStatusByCode.get(c.code);
+      const isPassing = c.status === 'passed' || c.status === 'exempt_pass';
+      if (!prevBest) {
+        bestStatusByCode.set(c.code, { status: c.status, credits: c.credits });
+      } else if (isPassing && prevBest.status !== 'passed' && prevBest.status !== 'exempt_pass') {
+        bestStatusByCode.set(c.code, { status: c.status, credits: c.credits });
+      } else if (
+        c.status === 'failed' &&
+        prevBest.status !== 'passed' &&
+        prevBest.status !== 'exempt_pass'
+      ) {
+        bestStatusByCode.set(c.code, { status: c.status, credits: c.credits });
+      }
+    }
   }
 
   for (const entry of bestStatusByCode.values()) {
@@ -454,8 +661,6 @@ export function normalizeTranscript(
       computedEarnedFallback += entry.credits;
     } else if (entry.status === 'failed') {
       failedCount += 1;
-    } else if (entry.status === 'waiting') {
-      waitingCount += 1;
     }
   }
 
@@ -506,6 +711,7 @@ export function normalizeTranscript(
     gpaSource,
     scale10Factor,
     passedCount,
+    studyingCount,
     waitingCount,
     failedCount,
     totalCourseCount,
@@ -528,6 +734,10 @@ function formatScoreBadge(course: NormalizedTranscriptCourse): string {
   return course.statusLabel;
 }
 
+function canonicalPendingStatus(status: TranscriptCourseStatus): TranscriptCourseStatus {
+  return status === 'studying' ? 'waiting' : status;
+}
+
 function buildAfterSignature(course: NormalizedTranscriptCourse): string {
   const compSig = course.components
     .map((c) => `${c.key}=${c.score === null ? 'n' : round2(c.score)}`)
@@ -537,7 +747,7 @@ function buildAfterSignature(course: NormalizedTranscriptCourse): string {
     course.grade10 === null ? 'n' : round2(course.grade10),
     course.grade4 === null ? 'n' : round2(course.grade4),
     course.letterGrade.trim().toUpperCase(),
-    course.status,
+    canonicalPendingStatus(course.status),
     course.examScore === null ? 'n' : round2(course.examScore),
     compSig,
   ].join(';');
@@ -575,12 +785,14 @@ export function diffGradeChanges(
       const componentDiffs: TimetableFieldDiff[] = [];
 
       if (prev) {
+        const prevCanonStatus = canonicalPendingStatus(prev.status);
+        const nextCanonStatus = canonicalPendingStatus(next.status);
         const isUnchangedEarlyUnlock =
           prev.gradeSource === 'printed_pdf' &&
           next.gradeSource === 'official' &&
           prev.letterGrade.trim().toUpperCase() === next.letterGrade.trim().toUpperCase() &&
           sameNumberRounded(prev.grade4, next.grade4) &&
-          prev.status === next.status;
+          prevCanonStatus === nextCanonStatus;
 
         if (!sameNumberRounded(prev.grade10, next.grade10)) {
           const grade10Diff: TimetableFieldDiff = {
@@ -613,9 +825,11 @@ export function diffGradeChanges(
             after: next.letterGrade || '—',
           });
         }
-        if (prev.status !== next.status) {
+        const prevCanonStatusForDiff = canonicalPendingStatus(prev.status);
+        const nextCanonStatusForDiff = canonicalPendingStatus(next.status);
+        if (prevCanonStatusForDiff !== nextCanonStatusForDiff) {
           const involvesFinalStatus =
-            prev.status !== 'waiting' || next.status !== 'waiting';
+            prevCanonStatusForDiff !== 'waiting' || nextCanonStatusForDiff !== 'waiting';
           if (involvesFinalStatus) {
             finalDiffs.push({
               field: 'result',
@@ -886,6 +1100,78 @@ function isNonGpaLetter(letter: string): boolean {
   return NON_GPA_LETTERS.has(letter.trim().toUpperCase());
 }
 
+export function sanitizeActiveSimulationInputs(
+  transcript: NormalizedTranscript,
+  sim: GpaSimulationState,
+): {
+  overrides: GpaSimCourseOverride[];
+  customCourses: GpaSimCustomCourse[];
+  activeSimCount: number;
+} {
+  const courseKeyToCanonical = new Map<string, string>();
+  const pendingCourseKeys = new Set<string>();
+  const activePendingExactCodes = new Set<string>();
+
+  for (const sem of transcript.semesters) {
+    for (const c of sem.courses) {
+      const canon = canonicalEquivKey(c.code, c.altCode);
+      courseKeyToCanonical.set(c.courseKey, canon);
+      if (c.status === 'studying' || c.status === 'waiting') {
+        pendingCourseKeys.add(c.courseKey);
+        activePendingExactCodes.add(normalizeCourseCode(c.code));
+        if (c.altCode) activePendingExactCodes.add(normalizeCourseCode(c.altCode));
+      }
+    }
+  }
+
+  const dedupedOverrides = new Map<string, GpaSimCourseOverride>();
+  for (const ov of Object.values(sim.overrides ?? {})) {
+    if (!ov || ov.credits <= 0) continue;
+    if (isExcludedTranscriptCourse({ code: ov.courseCode, credits: ov.credits })) continue;
+    const canon =
+      courseKeyToCanonical.get(ov.targetKey) ?? canonicalEquivKey(ov.courseCode, '');
+    // Drop stale `retake` overrides when the course or its direct equivalent (e.g. CSE 103 <-> CSE 102,
+    // without falsely conflating distinct siblings CSE 103 vs CSE 104) is actively studying/waiting
+    const isDirectlyPending = getEquivalentCourseCodes(ov.courseCode).some((eq) =>
+      activePendingExactCodes.has(eq),
+    );
+    if (
+      ov.mode === 'retake' &&
+      isDirectlyPending &&
+      !pendingCourseKeys.has(ov.targetKey)
+    ) {
+      continue;
+    }
+    const prev = dedupedOverrides.get(canon);
+    if (!prev || (ov.mode === 'pending' && prev.mode !== 'pending')) {
+      dedupedOverrides.set(canon, ov);
+    }
+  }
+
+  const overrides = [...dedupedOverrides.values()];
+  const customCourses: GpaSimCustomCourse[] = [];
+  const seenCustomCanons = new Set<string>();
+  for (const c of sim.customCourses ?? []) {
+    if (!c || c.credits <= 0) continue;
+    const normCode = c.courseCode ? normalizeCourseCode(c.courseCode) : '';
+    if (normCode && isExcludedTranscriptCourse({ code: normCode, credits: c.credits })) continue;
+    if (normCode) {
+      const canon = canonicalEquivKey(normCode, '');
+      if (dedupedOverrides.has(canon) || seenCustomCanons.has(canon)) continue;
+      seenCustomCanons.add(canon);
+      customCourses.push({ ...c, courseCode: normCode });
+    } else {
+      customCourses.push(c);
+    }
+  }
+
+  return {
+    overrides,
+    customCourses,
+    activeSimCount: overrides.length + customCourses.length,
+  };
+}
+
 export function simulateWhatIfGpa(
   transcript: NormalizedTranscript,
   sim: GpaSimulationState,
@@ -895,11 +1181,11 @@ export function simulateWhatIfGpa(
   const actualEarnedCredits = transcript.totalEarnedCredits;
   const scaleMultiplier = transcript.scale10Factor === 100 ? 10 : 1;
 
-  const overrideList = Object.values(sim.overrides ?? {}).filter(
-    (ov) => !isExcludedTranscriptCourse({ code: ov.courseCode, credits: ov.credits }),
-  );
-  const customList = (sim.customCourses ?? []).filter((c) => c.credits > 0);
-  const activeSimCount = overrideList.length + customList.length;
+  const {
+    overrides: overrideList,
+    customCourses: customList,
+    activeSimCount,
+  } = sanitizeActiveSimulationInputs(transcript, sim);
 
   if (activeSimCount === 0) {
     return {
@@ -962,7 +1248,10 @@ export function simulateWhatIfGpa(
         if (nextScore >= prevScore) {
           actualMap.set(canon, candidate);
         }
-      } else if (candidate.status === 'failed' && prev.status === 'waiting') {
+      } else if (
+        candidate.status === 'failed' &&
+        (prev.status === 'waiting' || prev.status === 'studying')
+      ) {
         actualMap.set(canon, candidate);
       } else if (candidate.status === prev.status && candidate.semesterCode >= prev.semesterCode) {
         actualMap.set(canon, candidate);
@@ -1044,7 +1333,7 @@ export function simulateWhatIfGpa(
 
     const isPassingSim = ov.letterGrade !== 'F';
 
-    if (!existing || existing.status === 'waiting') {
+    if (!existing || existing.status === 'waiting' || existing.status === 'studying') {
       if (isPassingSim) {
         projSum4 += ov.grade4 * ov.credits;
         projDenom4 += ov.credits;
@@ -1097,17 +1386,56 @@ export function simulateWhatIfGpa(
   for (const custom of customList) {
     const simNorm10 = custom.grade10 > 10.0001 ? custom.grade10 / 10 : custom.grade10;
     const isPassingSim = custom.letterGrade !== 'F';
-    if (isPassingSim) {
-      projSum4 += custom.grade4 * custom.credits;
-      projDenom4 += custom.credits;
-      projSum10 += simNorm10 * custom.credits;
-      projDenom10 += custom.credits;
-      projEarned += custom.credits;
-    } else if (convention === 'attempted_best') {
-      projSum4 += custom.grade4 * custom.credits;
-      projDenom4 += custom.credits;
-      projSum10 += simNorm10 * custom.credits;
-      projDenom10 += custom.credits;
+    const existing = custom.courseCode
+      ? actualMap.get(canonicalEquivKey(custom.courseCode, ''))
+      : undefined;
+
+    if (!existing || existing.status === 'waiting' || existing.status === 'studying') {
+      if (isPassingSim) {
+        projSum4 += custom.grade4 * custom.credits;
+        projDenom4 += custom.credits;
+        projSum10 += simNorm10 * custom.credits;
+        projDenom10 += custom.credits;
+        projEarned += custom.credits;
+      } else if (convention === 'attempted_best') {
+        projSum4 += custom.grade4 * custom.credits;
+        projDenom4 += custom.credits;
+        projSum10 += simNorm10 * custom.credits;
+        projDenom10 += custom.credits;
+      }
+      continue;
+    }
+
+    if (existing.status === 'failed') {
+      const old4 = existing.grade4 ?? 0;
+      const old10 = existing.grade10Norm ?? 0;
+      if (isPassingSim) {
+        projEarned += custom.credits;
+        if (convention === 'passed_only') {
+          projSum4 += custom.grade4 * custom.credits;
+          projDenom4 += custom.credits;
+          projSum10 += simNorm10 * custom.credits;
+          projDenom10 += custom.credits;
+        } else {
+          projSum4 += (custom.grade4 - old4) * custom.credits;
+          projSum10 += (simNorm10 - old10) * custom.credits;
+        }
+      } else if (convention === 'attempted_best' && custom.grade4 > old4) {
+        projSum4 += (custom.grade4 - old4) * custom.credits;
+        projSum10 += (simNorm10 - old10) * custom.credits;
+      }
+      continue;
+    }
+
+    if (existing.status === 'passed') {
+      const old4 = existing.grade4 ?? 0;
+      const old10 = existing.grade10Norm ?? 0;
+      if (custom.grade4 > old4 || (custom.grade4 === old4 && simNorm10 > old10)) {
+        projSum4 += (custom.grade4 - old4) * custom.credits;
+        projSum10 += (simNorm10 - old10) * custom.credits;
+      } else if (custom.courseCode) {
+        ignoredLowerImprovementCodes.push(custom.courseCode);
+      }
     }
   }
 

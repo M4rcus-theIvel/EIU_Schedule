@@ -1,5 +1,23 @@
 import { GoogleNotConfiguredError } from './googleAuthErrors';
 
+export interface GoogleAuthDiagnostics {
+  platform: 'web' | 'ios' | 'android' | 'other';
+  isConfigured: boolean;
+  runtimeBundleId: string;
+  expectedBundleId: string;
+  hasSideloadBundleSuffix: boolean;
+}
+
+export function getGoogleAuthDiagnostics(): GoogleAuthDiagnostics {
+  return {
+    platform: 'other',
+    isConfigured: false,
+    runtimeBundleId: '',
+    expectedBundleId: 'vn.edu.eiu.tkb',
+    hasSideloadBundleSuffix: false,
+  };
+}
+
 export function getEffectiveGoogleWebClientId(): string {
   return '';
 }

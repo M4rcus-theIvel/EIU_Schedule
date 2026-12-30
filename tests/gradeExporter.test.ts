@@ -231,3 +231,59 @@ test('buildStyledGradesXlsxBytes omits 0-credit semesters and stale excluded ove
   assert.equal(strFromU8(files['xl/worksheets/sheet1.xml']).includes('MET 100'), false);
   assert.equal(strFromU8(files['xl/worksheets/sheet1.xml']).includes('Định hướng 0 TC'), false);
 });
+
+test('buildStyledGradesXlsxBytes supports studying style and deduplicates Sheet 3 rows identically to activeSimCount', () => {
+  const grades: EiuGradesData = {
+    ds_diem_hocky: [
+      {
+        hoc_ky: 20251,
+        dtb_tich_luy_he_4: '2.00',
+        so_tin_chi_dat_tich_luy: 4,
+        ds_diem_mon_hoc: [
+          { ma_mon: 'CSE 100', ten_mon: 'Intro CS', so_tin_chi: 4, diem_tk: '6.2', diem_tk_so: '2.0', diem_tk_chu: 'C', ket_qua: 1 },
+        ],
+      },
+      {
+        hoc_ky: 20261,
+        ten_hoc_ky: 'HK1 2026-2027',
+        ds_diem_mon_hoc: [
+          { ma_mon: 'CSE 201', ten_mon: 'DSA', so_tin_chi: 4, diem_tk: '-', ket_qua: null },
+        ],
+      },
+    ],
+  };
+
+  const tr = normalizeTranscript(grades, null, {
+    activeSemesterCode: 20261,
+    activeSemesterEndYmd: '2027-01-30',
+    nowMs: Date.parse('2026-12-30T10:00:00+07:00'),
+  });
+  assert.equal(tr.studyingCount, 1);
+
+  const simState: GpaSimulationState = {
+    overrides: {},
+    customCourses: [
+      { id: 'c1', courseCode: 'CSE 101', name: 'CSE 101', credits: 4, letterGrade: 'A', grade10: 9.5, grade4: 4.0 },
+      { id: 'c2', courseCode: 'CSE 100', name: 'CSE 100 dup', credits: 4, letterGrade: 'A', grade10: 9.5, grade4: 4.0 },
+    ],
+  };
+  const simRes = simulateWhatIfGpa(tr, simState);
+  assert.equal(simRes.activeSimCount, 1);
+
+  const bytes = buildStyledGradesXlsxBytes({
+    transcript: tr,
+    studentId: '2431200164',
+    studentName: 'Student',
+    simulation: { state: simState, result: simRes },
+    exportedAtIso: '2026-12-30T10:00:00Z',
+  });
+
+  const xlsx = getXlsx();
+  const strFromU8 = getStrFromU8();
+  const files = assertOoxmlInvariants(bytes, 3);
+  assert.equal(strFromU8(files['xl/worksheets/sheet1.xml']).includes('Đang học'), true);
+  const wb = xlsx.read(bytes, { type: 'array' });
+  const s3Rows = xlsx.utils.sheet_to_json<unknown[]>(wb.Sheets['Gia lap GPA'], { header: 1 });
+  assert.equal(s3Rows[9]?.[1], 'CSE 101');
+  assert.equal(s3Rows.length, 10);
+});

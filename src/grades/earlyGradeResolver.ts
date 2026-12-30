@@ -332,7 +332,7 @@ export function computeRemainingSemesterHint(
 ): DeducedHiddenGradeHint | null {
   const waitingCourses = sem.courses.filter(
     (c) =>
-      c.status === 'waiting' &&
+      (c.status === 'waiting' || c.status === 'studying') &&
       !c.hasFinalGrade &&
       c.credits > 0 &&
       !NON_GPA_LETTERS.has(c.letterGrade.trim().toUpperCase()),

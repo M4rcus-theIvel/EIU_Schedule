@@ -109,6 +109,7 @@ export interface ClassSession {
   cancelReason: string;
   onlineLink: string;
   note?: string;
+  credits?: number | null;
 }
 
 export interface ParsedClassLocation {
@@ -265,6 +266,8 @@ export interface CachedTimetable {
   studentId: string;
   semesterCode: number;
   semesterName: string;
+  semesterStartYmd?: string;
+  semesterEndYmd?: string;
   sessions: ClassSession[];
   lastSyncedAt: string;
   schemaVersion?: number;

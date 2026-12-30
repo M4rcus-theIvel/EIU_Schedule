@@ -1,5 +1,23 @@
 import { GoogleCancelledError, GoogleNotConfiguredError } from './googleAuthErrors';
 
+export interface GoogleAuthDiagnostics {
+  platform: 'web' | 'ios' | 'android' | 'other';
+  isConfigured: boolean;
+  runtimeBundleId: string;
+  expectedBundleId: string;
+  hasSideloadBundleSuffix: boolean;
+}
+
+export function getGoogleAuthDiagnostics(): GoogleAuthDiagnostics {
+  return {
+    platform: 'web',
+    isConfigured: isGoogleSignInConfigured(),
+    runtimeBundleId: '',
+    expectedBundleId: 'vn.edu.eiu.tkb',
+    hasSideloadBundleSuffix: false,
+  };
+}
+
 const ENV_WEB_CLIENT_ID = (process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || '').trim();
 const CUSTOM_CLIENT_ID_KEY = 'eiu_custom_google_web_client_id';
 const GIS_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
