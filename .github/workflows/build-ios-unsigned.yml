@@ -36,31 +36,45 @@ jobs:
           node-version: '22'
           cache: 'npm'
 
+      - name: Install npm dependencies
+        run: npm ci
+
       - name: Check Google OAuth build-time config
         run: |
-          node -e "
-            const { resolveGoogleIosUrlScheme } = require('./plugins/withIosFreeSideload');
-            const iosRaw = process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || '';
-            const webRaw = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || '';
-            const ios = resolveGoogleIosUrlScheme(iosRaw);
-            const hasWeb = /^\d+-[a-z0-9_-]+\.apps\.googleusercontent\.com$/i.test(webRaw.trim().replace(/^[\"']+|[\"']+$/g, ''));
-            const status = ios.clientId ? 'configured (valid format)' : (iosRaw.trim() ? 'INVALID format (falling back to placeholder)' : 'not set (placeholder scheme)');
-            const webStatus = hasWeb ? 'configured (valid format)' : (webRaw.trim() ? 'INVALID format' : 'not set');
-            console.log('Google iOS Client ID:', status);
-            console.log('Google Web Client ID:', webStatus);
-            const fs = require('fs');
-            if (process.env.GITHUB_STEP_SUMMARY) {
-              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, [
+          node <<'EOF'
+          const fs = require('fs');
+          const { resolveGoogleIosUrlScheme } = require('./plugins/withIosFreeSideload');
+          const iosRaw = process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || '';
+          const webRaw = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || '';
+          const cleanWeb = webRaw.trim().replace(/^["']+|["']+$/g, '').trim();
+          const ios = resolveGoogleIosUrlScheme(iosRaw);
+          const hasWeb =
+            !cleanWeb.toLowerCase().includes('placeholder') &&
+            /^\d+-[a-z0-9_-]+\.apps\.googleusercontent\.com$/i.test(cleanWeb);
+          const status = ios.clientId
+            ? 'configured (valid format)'
+            : iosRaw.trim()
+              ? 'INVALID format (falling back to placeholder)'
+              : 'not set (placeholder scheme)';
+          const webStatus = hasWeb
+            ? 'configured (valid format)'
+            : webRaw.trim()
+              ? 'INVALID format'
+              : 'not set';
+          console.log('Google iOS Client ID:', status);
+          console.log('Google Web Client ID:', webStatus);
+          if (process.env.GITHUB_STEP_SUMMARY) {
+            fs.appendFileSync(
+              process.env.GITHUB_STEP_SUMMARY,
+              [
                 '### Google Sign-In Preflight',
                 '- **EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID:** ' + status,
                 '- **EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID:** ' + webStatus,
-                ''
-              ].join('\n'));
-            }
-          "
-
-      - name: Install npm dependencies
-        run: npm ci
+                '',
+              ].join('\n'),
+            );
+          }
+          EOF
 
       - name: Run typecheck and unit tests
         run: npm run typecheck && npm test
